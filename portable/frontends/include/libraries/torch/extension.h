@@ -331,7 +331,7 @@ inline void MaybeSetDevice(int) {} inline DeviceIndex current_device() { return 
 template <class T> struct integer_range { struct iterator { T v; T operator*() const { return v; } iterator& operator++() { ++v; return *this; } bool operator!=(iterator o) const { return v != o.v; } }; T b, e; iterator begin() const { return {b}; } iterator end() const { return {e}; } };
 template <class T> integer_range<T> irange(T end) { return {T(0), end}; }
 template <class T, class U> integer_range<T> irange(T begin, U end) { return {begin, T(end)}; }
-template <class T> struct intrusive_ptr { T* operator->() const; T& operator*() const; T* get() const; };
+template <class T> struct intrusive_ptr { T* operator->() const; T& operator*() const; T* get() const; explicit operator bool() const; };
 template <class T, class... A> intrusive_ptr<T> make_intrusive(A&&...);
 template <class T> struct List { size_t size() const; T get(size_t) const; };
 // ATen/core/dispatch/Dispatcher.h: calling a registered operator (host code).
@@ -384,13 +384,15 @@ template <class T> struct class_ { class_(const std::string&, const std::string&
 using at::Tensor;
 }  // namespace torch
 
-// Checks: evaluated for parsing only.
-#define TORCH_CHECK(condition, ...) ((void)(condition))
-#define TORCH_CHECK_VALUE(condition, ...) ((void)(condition))
+// Checks: calls the host IR reads (frontends/host_ir.py); they do nothing.
+template <class... A> inline void qpel_host_check(bool, const A&...) {}
+template <class... A> inline void qpel_host_error(const A&...) {}
+#define TORCH_CHECK(condition, ...) qpel_host_check(static_cast<bool>(condition), ##__VA_ARGS__)
+#define TORCH_CHECK_VALUE(condition, ...) qpel_host_check(static_cast<bool>(condition), ##__VA_ARGS__)
 #define TORCH_INTERNAL_ASSERT(condition, ...) ((void)(condition))
 #define AT_ASSERTM(condition, ...) ((void)(condition))
 #define AT_ASSERT(condition, ...) ((void)(condition))
-#define AT_ERROR(...) ((void)0)
+#define AT_ERROR(...) qpel_host_error(__VA_ARGS__)
 #define C10_CUDA_KERNEL_LAUNCH_CHECK() ((void)0)
 #define C10_CUDA_CHECK(expression) ((void)(expression))
 #define C10_CUDA_CHECK_WARN(expression) ((void)(expression))

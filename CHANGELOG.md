@@ -74,6 +74,14 @@ older programs keep building.
   16 bytes) (3DGS 10 of 23, 2DGS 7 of 23; the rest
   are recorded invalid), both `rasterize_to_indices` kernels, llama.cpp's `cumsum_kernel` and 16 Metal kernels (sums,
   norms, argsort, conv transpose, `mul_mm_id_map0`). Coverage 519 of 2364.
+- **The host IR, first slice** (HOST.md, frontends/host_ir.py): a launcher's host function read from clang's AST
+  (tensor queries, integer locals with C++'s conversions, `TORCH_CHECK` and `AT_ERROR`, `if` on scalars, gsplat's
+  `dispatch::dispatch` over channel counts, the lambda instances it calls, `cudaFuncSetAttribute` for dynamic shared
+  memory, launches with their grid, block and shared memory) and turned into a PyTorch op that runs built qpel
+  packages on the Apple GPU. gsplat's `launch_rasterize_to_pixels_3dgs_fwd_kernel`, unmodified, gives every pixel of
+  the rasterizer's cases bit for bit as the package run by hand, and raises the launcher's own errors
+  (tests/test_host_ir.py). The PyTorch stand-in's `TORCH_CHECK`, `TORCH_CHECK_VALUE` and `AT_ERROR` became calls the
+  host IR reads.
 
 ### Fixed
 - The wheel now ships frontends/coalesced.py and frontends/soft_double.py.
