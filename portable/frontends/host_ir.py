@@ -47,6 +47,12 @@ SIZES = {'float': 4, 'double': 8, 'half': 2, '__half': 2, 'int': 4, 'unsigned in
          'int64_t': 8, 'uint64_t': 8, 'long long': 8, 'bool': 1, 'char': 1, 'int8_t': 1, 'uint8_t': 1,
          'int16_t': 2, 'uint16_t': 2, 'vec2': 8, 'vec3': 12, 'vec4': 16, 'glm::vec2': 8, 'glm::vec3': 12, 'glm::vec4': 16,
          'mat2': 16, 'mat3': 36, 'mat4': 64, 'float2': 8, 'float3': 12, 'float4': 16}
+CASTS = ('ImplicitCastExpr', 'CStyleCastExpr', 'CXXStaticCastExpr', 'CXXFunctionalCastExpr')
+LOGICAL = {'<', '>', '<=', '>=', '==', '!=', '&&', '||'}
+DTYPES = {'float': 'float32', 'double': 'float64', 'at::Half': 'float16', 'c10::Half': 'float16', '__half': 'float16',
+          'at::BFloat16': 'bfloat16', 'c10::BFloat16': 'bfloat16', 'bool': 'bool', 'int8_t': 'int8', 'uint8_t': 'uint8',
+          'int16_t': 'int16', 'int': 'int32', 'int32_t': 'int32', 'int64_t': 'int64', 'long': 'int64'}
+DEVICE_GUARDS = {'cudaSetDevice'}
 OPERATORS = {'+', '-', '*', '/', '%', '<<', '>>', '&', '|', '^', '<', '>', '<=', '>=', '==', '!=', '&&', '||'}
 
 
@@ -125,6 +131,17 @@ def _templates(unit):
     return kernels, methods, contains
 
 
+def _constants(method):
+    """A lambda instance's std::integral_constant<T, v> template arguments, as (T, v)."""
+    out = []
+    for c in method.get('inner', ()):
+        found = c.get('kind') == 'TemplateArgument' and \
+            re.fullmatch(r'std::integral_constant<([^,]+),\s*(-?\d+)>', c.get('type', {}).get('qualType', ''))
+        if found:
+            out.append((integer_type(found.group(1)), int(found.group(2))))
+    return out
+
+
 def _template_values(method):
     """A lambda instance's template arguments: a value, or the v of std::integral_constant<T, v>."""
     out = []
@@ -159,7 +176,7 @@ class Reader:
             self.parameters.append({'name': p['name'], 'kind': kind, 'type': integer_type(t) or 'tensor'})
         self.tensors = {p['name'] for p in self.parameters if p['kind'] != 'scalar'}
         self.names = {p['name'] for p in self.parameters}
-        self.value = []  # std::integral_constant values of the enclosing lambda instances
+        self.constants = []  # (T, v) of the std::integral_constant arguments of the enclosing lambda instances
 
     # expressions
     def tensor(self, node):
@@ -178,12 +195,21 @@ class Reader:
             if t is None:
                 raise HostError(f'a cast to {_type(raw)}{_where(raw)}')
             return ['cast', t, self.expr(raw['inner'][0])]
+        if kind in CASTS and raw.get('castKind') == 'PointerToBoolean':
+            return ['nonnull', self.expr(raw['inner'][0])]
         if kind == 'ImplicitCastExpr' and raw.get('castKind') == 'NullToPointer':
             return ['null']
         node = _strip(raw)
         if node is not raw:
             return self.expr(node)
-        if kind in ('CStyleCastExpr', 'CXXStaticCastExpr', 'CXXFunctionalCastExpr') and integer_type(_type(node)):
+        if kind == 'CXXFunctionalCastExpr' and node.get('castKind') == 'ConstructorConversion' and 'dim3' in _type(node):
+            return self.expr(node['inner'][0])  # dim3(x)
+        if kind in CASTS and kind != 'ImplicitCastExpr':
+            if node.get('castKind') == 'NoOp' and integer_type(_type(node)):
+                return self.expr(node['inner'][0])
+            if node.get('castKind') not in ('IntegralCast', 'IntegralToBoolean', 'BooleanToIntegral') or \
+                    not integer_type(_type(node)):
+                raise HostError(f'a {node.get("castKind")} cast to {_type(node)}{_where(node)}')
             return ['cast', integer_type(_type(node)), self.expr(node['inner'][0])]
         if kind == 'IntegerLiteral':
             return ['int', int(node['value']), integer_type(_type(node)) or 'i64']
@@ -197,14 +223,18 @@ class Reader:
             name = node.get('referencedDecl', {}).get('name')
             if name in self.names:
                 return ['name', name]
-            if name == 'value' and self.value and self.value[-1] is not None:  # ChannelsT::value
-                return ['int', self.value[-1], integer_type(_type(node)) or 'i32']
+            if name == 'value' and self.constants:  # ChannelsT::value, ChannelsT a std::integral_constant<T, v>
+                t = integer_type(_type(node.get('referencedDecl', node)))
+                found = [v for ts in self.constants for u, v in ts if u == t]
+                if len(found) != 1:
+                    raise HostError(f'value of type {t} is not one integral_constant argument of the lambdas{_where(node)}')
+                return ['int', found[0], t]
             raise HostError(f'{name} is not a parameter or local of the host function{_where(node)}')
         if kind == 'UnaryOperator' and node.get('opcode') in ('-', '!', '~', '+'):
-            return ['unary', node['opcode'], self.expr(node['inner'][0]), integer_type(_type(node)) or 'bool']
+            return ['unary', node['opcode'], self.expr(node['inner'][0]), self.result(node, node['opcode'] == '!')]
         if kind == 'BinaryOperator' and node.get('opcode') in OPERATORS:
             a, b = (self.expr(c) for c in node['inner'])
-            return ['binary', node['opcode'], a, b, integer_type(_type(node)) or 'bool']
+            return ['binary', node['opcode'], a, b, self.result(node, node['opcode'] in LOGICAL)]
         if kind == 'ConditionalOperator':
             return ['cond'] + [self.expr(c) for c in node['inner']]
         if kind == 'UnaryExprOrTypeTraitExpr' and node.get('name') == 'sizeof':
@@ -226,7 +256,8 @@ class Reader:
                 if method == 'size':
                     return ['size', tensor, self.expr(node['inner'][1])]
                 if method.endswith('data_ptr'):
-                    return ['data', tensor]
+                    found = re.search(r'([\w:]+)\s*\*\s*$', re.sub(r'\bconst\b', '', _type(node)).strip())
+                    return ['data', tensor, found.group(1) if found else None]
                 return [method, tensor]
         if kind in ('CXXTemporaryObjectExpr', 'CXXConstructExpr', 'InitListExpr') and 'dim3' in _type(node):
             parts = [self.expr(c) for c in node.get('inner', ()) if c.get('kind') != 'CXXDefaultArgExpr']
@@ -235,6 +266,13 @@ class Reader:
             return ['dim3'] + parts + [['int', 1, 'u32']] * (3 - len(parts))
         raise HostError(f'{kind} is not in the host IR yet{_where(node)}')
 
+    @staticmethod
+    def result(node, logical):
+        t = integer_type(_type(node))
+        if t is None or (t == 'bool') != logical:
+            raise HostError(f'{node.get("opcode")} on {_type(node)}{_where(node)}')
+        return t
+
     def message(self, nodes):
         out = []
         for n in nodes:
@@ -242,10 +280,7 @@ class Reader:
             if s.get('kind') == 'StringLiteral':
                 out.append(json.loads(s['value']))
             else:
-                try:
-                    out.append(self.expr(n))
-                except HostError:
-                    out.append('?')
+                out.append(self.expr(n))
         return out
 
     # statements
@@ -257,11 +292,11 @@ class Reader:
 
     def lambda_body(self, method):
         body = next(c for c in method.get('inner', ()) if c.get('kind') == 'CompoundStmt')
-        self.value.append((_template_values(method) or [None])[0])
+        self.constants.append(_constants(method))
         try:
             return self.block(body.get('inner', ()))
         finally:
-            self.value.pop()
+            self.constants.pop()
 
     def statement(self, node):
         kind = node.get('kind')
@@ -277,18 +312,26 @@ class Reader:
                 out.extend(self.declaration(d))
             return out
         if kind == 'IfStmt':
+            if node.get('hasInit') or node.get('hasVar') or node.get('isConsteval'):
+                raise HostError(f'an if with an initializer or a declaration{_where(node)}')
             inner = node['inner']
             condition = inner[0]
+            then = self.statement(inner[1])
+            other = self.statement(inner[2]) if node.get('hasElse') else []
             limit = self.shared_limit(condition)
             if limit:
+                if other or not all('error' in t or 'check' in t for t in then):
+                    raise HostError(f'cudaFuncSetAttribute guarding more than an error{_where(node)}')
                 return [limit]  # its error branch is the shared memory check on Metal's side
-            then = self.statement(inner[1]) if len(inner) > 1 else []
-            other = self.statement(inner[2]) if len(inner) > 2 else []
             return [{'if': self.expr(condition), 'then': then, 'else': other}]
         node = _strip(node)
         kind = node.get('kind')
         if kind == 'CStyleCastExpr' and node.get('castKind') == 'ToVoid':
-            return []  # (void)x
+            x = _strip(node['inner'][0])
+            if x.get('kind') in ('DeclRefExpr', 'IntegerLiteral', 'CXXBoolLiteralExpr') or \
+                    (x.get('kind') == 'CallExpr' and (_callee(x) or {}).get('name') in DEVICE_GUARDS):
+                return []  # (void)x; C10_CUDA_CHECK(cudaSetDevice(d)): the op runs on PyTorch's MPS device
+            raise HostError(f'(void) of {x.get("kind")} {(_callee(x) or {}).get("name", "")}{_where(node)}')
         if kind == 'CallExpr':
             callee = (_callee(node) or {}).get('name')
             args = node['inner'][1:]
@@ -363,10 +406,16 @@ class Reader:
     def shared_limit(self, condition):
         """`cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, n) != cudaSuccess`."""
         c = _strip(condition)
+        compare = None
         if c.get('kind') == 'BinaryOperator':
-            c = _strip(c['inner'][0])
+            compare, c = c, _strip(c['inner'][0])
         if c.get('kind') != 'CallExpr' or (_callee(c) or {}).get('name') != 'cudaFuncSetAttribute':
             return None
+        success = compare['inner'][1] if compare else {}
+        while success.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and success.get('inner'):
+            success = success['inner'][0]
+        if compare is None or compare.get('opcode') != '!=' or success.get('referencedDecl', {}).get('name') != 'cudaSuccess':
+            raise HostError(f'cudaFuncSetAttribute other than `!= cudaSuccess`{_where(c)}')
         kernel, attribute, size = c['inner'][1:4]
         while attribute.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and attribute.get('inner'):
             attribute = attribute['inner'][0]
@@ -478,9 +527,15 @@ def _mod(a, b, t):
     return _w(a - b * _div(a, b, "i64"), t)
 
 
-def _check(ok, message):
-    if not ok:
-        raise ValueError("".join(str(m) for m in message))
+def _fail(*message):
+    raise ValueError("".join(str(m) for m in message))
+
+
+def _data(t, name, dtype):
+    """t.data_ptr<T>(): the tensor must hold T, as PyTorch checks."""
+    if t is not None and t.dtype != dtype:
+        raise ValueError(name + " holds " + str(t.dtype) + ", the launcher reads it as " + str(dtype))
+    return t
 
 
 def _tensor(t, name):
@@ -542,6 +597,8 @@ class Emitter:
             return _identifier(x[1])
         if op == 'null':
             return 'None'
+        if op == 'nonnull':
+            return f'({self.e(x[1])} is not None)'
         if op == 'cast':
             return f'_w({self.e(x[2])}, {x[1]!r})'
         if op == 'unary':
@@ -570,7 +627,9 @@ class Emitter:
         if op == 'has_value':
             return f'({_identifier(x[1])} is not None)'
         if op == 'data':
-            return _identifier(x[1])
+            if x[2] not in DTYPES:
+                raise HostError(f'{x[1]}.data_ptr<{x[2]}>: no PyTorch dtype for {x[2]}')
+            return f'_data({_identifier(x[1])}, {x[1]!r}, torch.{DTYPES[x[2]]})'
         if op == 'dim3':
             return '(' + ', '.join(self.e(p) for p in x[1:]) + ')'
         raise HostError(f'expression {op}')
@@ -584,10 +643,11 @@ class Emitter:
                 self.lines.append(f'{pad}{_identifier(s["let"])} = {self.e(s["value"])}')
             elif 'set' in s:
                 self.lines.append(f'{pad}{_identifier(s["set"])} = {self.e(s["value"])}')
-            elif 'check' in s:
-                self.lines.append(f'{pad}_check({self.e(s["check"])}, {self.message(s["message"])})')
+            elif 'check' in s:  # the message is computed only when the check fails, as in C++
+                self.lines.append(f'{pad}if not {self.e(s["check"])}:')
+                self.lines.append(f'{pad}    _fail({self.message(s["message"])})')
             elif 'error' in s:
-                self.lines.append(f'{pad}_check(False, {self.message(s["error"])})')
+                self.lines.append(f'{pad}_fail({self.message(s["error"])})')
             elif 'if' in s:
                 self.lines.append(f'{pad}if {self.e(s["if"])}:')
                 self.block(s['then'], depth + 1)
@@ -602,7 +662,7 @@ class Emitter:
                 raise HostError(f'statement {sorted(s)}')
 
     def message(self, parts):
-        return '[' + ', '.join(repr(p) if isinstance(p, str) else self.e(p) for p in parts) + ']'
+        return ', '.join(repr(p) if isinstance(p, str) else self.e(p) for p in parts)
 
     @staticmethod
     def shared_name(kernel):
@@ -632,14 +692,15 @@ class Emitter:
         n = self.launches
         folder = os.path.relpath(package/'generated', self.out.parent)
         lines = [f'_g{n} = {self.e(s["grid"])}', f'_b{n} = {self.e(s["block"])}',
-                 f'_check(_b{n} == {tuple(stage["blockShape"])!r}, ["{kernel} was built for blocks of {tuple(stage["blockShape"])}, '
-                 f'the launch has ", _b{n}])',
+                 f'if _b{n} != {tuple(stage["blockShape"])!r}:',
+                 f'    _fail("{kernel} was built for blocks of {tuple(stage["blockShape"])}, the launch has ", _b{n})',
                  f'_s{n} = {self.e(s["shared"])}',
-                 f'_check(_s{n} == {self.packages[kernel].get("dynamic_shared", 0)}, ["{kernel} was built for '
-                 f'{self.packages[kernel].get("dynamic_shared", 0)} bytes of dynamic shared memory, the launch asks for ", _s{n}])',
-                 f'_check(_s{n} <= {self.shared_name(kernel)}, ["the launch asks for more shared memory than it opted in to"])'
-                 if self.packages[kernel].get('dynamic_shared') else None,
-                 f'_in{n}, _shape{n}, _val{n}, _out{n} = {{}}, {{}}, {{}}, []']
+                 f'if _s{n} != {self.packages[kernel].get("dynamic_shared", 0)}:',
+                 f'    _fail("{kernel} was built for {self.packages[kernel].get("dynamic_shared", 0)} bytes of dynamic shared '
+                 f'memory, the launch asks for ", _s{n})',
+                 f'if _s{n} > {self.shared_name(kernel)}:',
+                 f'    _fail("the launch asks for ", _s{n}, " bytes of dynamic shared memory, more than it opted in to")',
+                 f'_in{n}, _shape{n}, _val{n}, _out{n}, _omit{n} = {{}}, {{}}, {{}}, [], []']
         tensors = {}  # resource -> Python expression of the tensor (or None)
         for param, arg in zip(parameters, s['arguments']):
             r = resources[binding[param]]
@@ -651,7 +712,9 @@ class Emitter:
                     lines += [f'if {value} is not None:',
                               f'    _in{n}[{r["name"]!r}] = _flat({value}, {r["name"]!r}, torch.{dtype})']
                 if r['kind'] in ('inout', 'output'):
-                    lines.append(f'_out{n}.append(({value}, {r["name"]!r}))')
+                    lines += [f'if {value} is not None:', f'    _out{n}.append(({value}, {r["name"]!r}))']
+                if r['kind'] == 'output':
+                    lines += [f'else:', f'    _omit{n}.append({r["name"]!r})']
             elif r['kind'] == 'value':
                 lines.append(f'_val{n}[{r["name"]!r}] = _scalar({value}, {r["type"]!r})')
             elif r['kind'] == 'shape':
@@ -662,8 +725,10 @@ class Emitter:
             groups = stage.get('groups')
             if groups != ['W*H*N', '1', '1']:
                 raise HostError(f'{kernel}: groups {groups}')
-            lines += [f'_check(_g{n}[1] == 1 and _g{n}[2] == 1, ["a launch grid of ", _g{n}])',
+            lines += [f'if _g{n}[1] != 1 or _g{n}[2] != 1:', f'    _fail("a launch grid of ", _g{n})',
                       f'_shape{n}[{stage["grid"]!r}] = (_g{n}[0], 1, 1)']
+        else:  # the package derives its grid from its shapes; the launch's would go unchecked
+            raise HostError(f'{kernel}: a package over the {stage.get("domain")} domain')
         for r in plan['resources']:
             if r['kind'] != 'shape' or r['name'] == (stage['grid'] if stage.get('domain') == 'groups' else None):
                 continue
@@ -675,7 +740,7 @@ class Emitter:
                 continue
             options = ' or '.join(f'(_elements({t}, {b}) if {t} is not None else None)' for t, b in sized)
             lines.append(f'_shape{n}.setdefault({r["name"]!r}, {options} or (1, 1, 1))')
-        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n})',
+        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n}, omit=_omit{n})',
                   f'for _t, _name in _out{n}:',
                   f'    _store(_t, _name, _r{n}[_name])']
         self.lines += [pad + line for line in lines if line is not None]
@@ -693,8 +758,18 @@ class Emitter:
                 self.lines.append(f'        _tensor({_identifier(p["name"])}, {p["name"]!r})')
             else:
                 self.lines.append(f'    {_identifier(p["name"])} = _w({_identifier(p["name"])}, {p["type"]!r})')
+        launched = sorted({s['launch'] for s in _launches(ir['body']) if s['launch'] in self.packages})
+        self.lines += [f'    {self.shared_name(k)} = 49152  # CUDA\'s dynamic shared memory without an opt-in' for k in launched]
         self.block(ir['body'], 1)
         return '\n'.join(self.lines) + '\n'
+
+
+def _launches(body):
+    for s in body:
+        if 'launch' in s:
+            yield s
+        for key in ('then', 'else'):
+            yield from _launches(s.get(key, ()))
 
 
 def generate(ir, packages, out):

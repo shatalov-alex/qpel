@@ -67,6 +67,71 @@ class Semantics(unittest.TestCase):
                 module.f(0, 0)
 
 
+    def test_lazy_messages_and_null_tests(self):
+        """A check's message is computed only when it fails; a pointer tested as a bool is a null test."""
+        from frontends import host_ir
+        ir = {'function': 'g', 'source': 'g.cu', 'parameters': [{'name': 'o', 'kind': 'optional', 'type': 'tensor'},
+                                                                {'name': 'a', 'kind': 'scalar', 'type': 'i32'}],
+              'body': [{'check': ['bool', True], 'message': ['n=', ['size', 'o', ['int', 0, 'i64']]]},
+                       {'let': 's', 'type': 'i32', 'value': ['binary', '<<', ['name', 'a'], ['int', 31, 'i32'], 'i32']},
+                       {'let': 'c', 'type': 'i32', 'value': ['cond', ['binary', '&&', ['nonnull', ['name', 'o']],
+                                                                     ['bool', True], 'bool'], ['int', 1, 'i32'], ['int', 2, 'i32']]},
+                       {'error': ['s=', ['name', 's'], ' c=', ['name', 'c']]}]}
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                import torch  # noqa: F401
+            except ImportError:
+                unavailable(self, 'gpu', 'PyTorch required')
+            module = load(host_ir.generate(ir, {}, Path(work)/'op.py'), 'lazy_op')
+            with self.assertRaisesRegex(ValueError, r'^s=-2147483648 c=2$'):
+                module.g(None, 1)
+
+
+REFUSED = r"""
+#include <cuda_runtime.h>
+namespace at { struct Tensor { template <class T> T* data_ptr() const; }; }
+__global__ void k(float* x) {}
+void pointer_arithmetic(at::Tensor x, int n) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>() + n); }
+void void_memset(at::Tensor x) { (void)cudaMemsetAsync(x.data_ptr<float>(), 0, 4, 0); }
+void opt_in_success(at::Tensor x) {
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 4) == cudaSuccess) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); }
+}
+void opt_in_guarding_launch(at::Tensor x) {
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 4) != cudaSuccess) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); }
+}
+void if_init(int n) { if (int m = n; m > 0) {} }
+void null_test(at::Tensor x) { if (static_cast<bool>(x.data_ptr<float>())) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); } }
+"""
+
+
+@unittest.skipUnless(shutil.which('clang'), 'clang required')
+class Refused(unittest.TestCase):
+    """Constructs the host IR does not carry raise HostError, never vanish from the IR."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.TemporaryDirectory(prefix='qpel-host-ir-')
+        cls.source = Path(cls.work.name)/'launchers.cu'
+        cls.source.write_text(REFUSED)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def test_refused(self):
+        from frontends import host_ir
+        for function, message in (('pointer_arithmetic', r'\+ on float \*'), ('void_memset', r'\(void\) of CallExpr cudaMemsetAsync'),
+                                  ('opt_in_success', '!= cudaSuccess'), ('opt_in_guarding_launch', 'guarding more than an error'),
+                                  ('if_init', 'initializer')):
+            with self.subTest(function), self.assertRaisesRegex(host_ir.HostError, message):
+                host_ir.read(self.source, function, [], [])
+
+    def test_a_pointer_as_bool_is_a_null_test(self):
+        from frontends import host_ir
+        ir = host_ir.read(self.source, 'null_test', [], [])
+        self.assertEqual(ir['body'][0]['if'], ['nonnull', ['data', 'x', 'float']])
+
+
 @unittest.skipUnless(shutil.which('clang'), 'clang required')
 class Read(unittest.TestCase):
     @classmethod
@@ -167,6 +232,10 @@ class AppleGPU(unittest.TestCase):
             args = self.tensors(case)
             import torch
             args['colors'] = torch.cat([args['colors'], args['colors'][..., :1]], -1)
+            self.op.launch_rasterize_to_pixels_3dgs_fwd_kernel(**args)
+        with self.assertRaisesRegex(ValueError, 'conics holds torch.int32, the launcher reads it as torch.float32'):
+            args = self.tensors(case)
+            args['conics'] = args['conics'].view(torch.int32)
             self.op.launch_rasterize_to_pixels_3dgs_fwd_kernel(**args)
         with self.assertRaisesRegex(ValueError, 'Unsupported number of color channels: 7'):
             args = self.tensors(case)
