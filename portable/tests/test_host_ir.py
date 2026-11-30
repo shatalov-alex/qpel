@@ -86,6 +86,38 @@ class Semantics(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'^s=-2147483648 c=2$'):
                 module.g(None, 1)
 
+    def test_helpers_loops_and_conversions(self):
+        """A called host function returning a tuple, std::tie's conversions, a compound assignment into a narrower
+        type, a loop variable's wrap, a return inside a loop, and names the generated Python uses itself."""
+        from frontends import host_ir
+        ir = {'function': 'h', 'source': 'h.cu', 'parameters': [{'name': 'n', 'kind': 'scalar', 'type': 'i64'},
+                                                                {'name': 'max', 'kind': 'scalar', 'type': 'i32'}],
+              'functions': {'pair_0': {'name': 'pair', 'parameters': [{'name': 'a', 'kind': 'scalar', 'type': 'u64'}],
+                                       'returns': ['u64', 'u64'],
+                                       'body': [{'return': ['tuple', ['name', 'a'],
+                                                            ['binary', '-', ['name', 'a'], ['int', 1, 'u64'], 'u64']]}]}},
+              'body': [{'let': '_t', 'type': 'i64', 'value': None},
+                       {'let': 'b', 'type': 'i64', 'value': None},
+                       {'unpack': ['_t', 'b'], 'types': ['i64', 'i64'], 'value': ['call', 'pair_0', [['cast', 'u64', ['name', 'n']]]]},
+                       {'let': 'c', 'type': 'u8', 'value': ['int', 250, 'u8']},
+                       {'set': 'c', 'value': ['cast', 'u8', ['binary', '+', ['cast', 'i32', ['name', 'c']], ['int', 10, 'i32'], 'i32']]},
+                       {'for': 'i', 'type': 'i8', 'begin': ['int', 126, 'i64'], 'end': ['int', 129, 'i64'],
+                        'body': [{'if': ['binary', '<', ['name', 'i'], ['int', 0, 'i8'], 'bool'],
+                                  'then': [{'error': ['t=', ['name', '_t'], ' b=', ['name', 'b'], ' c=', ['name', 'c'],
+                                                      ' i=', ['name', 'i'], ' max=', ['name', 'max']]}], 'else': []},
+                                 {'if': ['binary', '==', ['name', 'max'], ['int', 1, 'i32'], 'bool'],
+                                  'then': [{'return': None}], 'else': []}]},
+                       {'error': ['after the loop']}]}
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                import torch  # noqa: F401
+            except ImportError:
+                unavailable(self, 'gpu', 'PyTorch required')
+            module = load(host_ir.generate(ir, {}, Path(work)/'op.py'), 'helpers_op')
+            with self.assertRaisesRegex(ValueError, r'^t=0 b=-1 c=4 i=-128 max=7$'):
+                module.h(0, 7)  # 0 - 1 in u64, then i64: -1; 250 + 10 in u8: 4; i8 126, 127, then -128
+            self.assertIsNone(module.h(0, 1))  # the return leaves the function from inside the loop
+
 
 REFUSED = r"""
 #include <cuda_runtime.h>
@@ -101,6 +133,17 @@ void opt_in_guarding_launch(at::Tensor x) {
 }
 void if_init(int n) { if (int m = n; m > 0) {} }
 void null_test(at::Tensor x) { if (static_cast<bool>(x.data_ptr<float>())) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); } }
+void lambda_return(at::Tensor x, int n) {
+    [&] { if (n == 0) { return; } k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); }();
+    k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>());
+}
+void lambda_arguments(at::Tensor x, int n) { [&](int m) { k<<<dim3(m), dim3(1)>>>(x.data_ptr<float>()); }(n); }
+void done() {}
+void return_void_call() { return done(); }
+void unsigned_storage(at::Tensor x) { k<<<dim3(1), dim3(1)>>>(reinterpret_cast<float*>(x.data_ptr<unsigned int>())); }
+extern "C" void __assert_fail(const char*, const char*, unsigned int, const char*);
+#define glibc_assert(e) (static_cast<bool>(e) ? void(0) : __assert_fail(#e, __FILE__, __LINE__, __func__))
+void glibc_style(int n) { glibc_assert(n > 0); }
 """
 
 
@@ -122,9 +165,20 @@ class Refused(unittest.TestCase):
         from frontends import host_ir
         for function, message in (('pointer_arithmetic', r'\+ on float \*'), ('void_memset', r'\(void\) of CallExpr cudaMemsetAsync'),
                                   ('opt_in_success', '!= cudaSuccess'), ('opt_in_guarding_launch', 'guarding more than an error'),
-                                  ('if_init', 'initializer')):
+                                  ('if_init', 'initializer'), ('lambda_return', 'return inside an inlined lambda'),
+                                  ('lambda_arguments', 'lambda (with parameters|called with arguments)')):
             with self.subTest(function), self.assertRaisesRegex(host_ir.HostError, message):
                 host_ir.read(self.source, function, [], [])
+
+    def test_accepted(self):
+        from frontends import host_ir
+        self.assertEqual(host_ir.read(self.source, 'return_void_call', [], [])['body'],
+                         [{'do': ['call', 'done_0', []]}, {'return': None}])
+        launch = host_ir.read(self.source, 'unsigned_storage', [], [])['body'][0]
+        self.assertEqual(launch['arguments'], [['data', 'x', 'unsigned int']])
+        check = host_ir.read(self.source, 'glibc_style', [], [])['body'][0]
+        self.assertEqual(check['message'], ['Assertion failed: n > 0'])
+        self.assertEqual(check['check'][:2], ['cast', 'bool'])
 
     def test_a_pointer_as_bool_is_a_null_test(self):
         from frontends import host_ir
@@ -241,6 +295,164 @@ class AppleGPU(unittest.TestCase):
             args = self.tensors(case)
             args['colors'] = args['colors'].repeat(1, 1, 3)[..., :7].contiguous()
             self.op.launch_rasterize_to_pixels_3dgs_fwd_kernel(**args)
+
+
+INTERSECT = 'gsplat/gsplat/cuda/csrc/IntersectTile.cu'
+
+
+def intersect_plan():
+    """gsplat's tile intersection kernel alone, as launch_intersect_tile_kernels launches it: the counting pass's
+    plan (corpus/gsplat/plans/intersect_tile_count) without its scan, the intersections' ids outputs sized by their
+    own shape."""
+    plan = json.loads((HERE/'corpus/gsplat/plans/intersect_tile_count.plan.json').read_text())
+    renamed = {'unused_isect_ids': 'isect_ids', 'unused_flatten_ids': 'flatten_ids'}
+    resources = []
+    for r in plan['resources']:
+        if r['name'] == 'cumsum':
+            continue
+        r = dict(r, name=renamed.get(r['name'], r['name']))
+        if r['name'] in ('isect_ids', 'flatten_ids'):
+            r.update(kind='output', extent='isects')
+        resources.append(r)
+    resources.append({'name': 'isects', 'kind': 'shape', 'type': 'shape3', 'extent': None})
+    stage = dict(plan['stages'][0], bindings=[dict(b, resource=renamed.get(b['resource'], b['resource']))
+                                              for b in plan['stages'][0]['bindings']])
+    return dict(plan, module='gsplat_intersect_tile', resources=resources, stages=[stage])
+
+
+def bits_for_count(n):
+    return 0 if n <= 1 else (n - 1).bit_length()
+
+
+def read_intersect():
+    from frontends import corpus, host_ir
+    entry = next(e for e in corpus.entries() if e['source'] == INTERSECT)
+    return host_ir.read(corpus.CORPUS/INTERSECT, 'launch_intersect_tile_kernels', [corpus.CORPUS/i for i in entry['include']],
+                        corpus.build_defines(entry))
+
+
+@unittest.skipUnless(shutil.which('clang'), 'clang required')
+class IntersectRead(unittest.TestCase):
+    def test_read(self):
+        ir = read_intersect()
+        self.assertEqual(sorted(f['name'] for f in ir['functions'].values()),
+                         ['aligned_chunk', 'bits_for_count', 'ceil_div', 'chunk', 'device_count'])
+        loop = next(s for s in ir['body'] if 'for' in s)
+        self.assertEqual(len(list(launches(loop['body']))), 1)
+        self.assertTrue(any(s.get('message') == ['Assertion failed: image_n_bits + tile_n_bits <= 32'] for s in ir['body']))
+        self.assertNotIn(str(Path.home()), json.dumps(ir))
+
+
+@unittest.skipUnless(shutil.which('clang++'), 'clang++ required')
+class IntersectLauncher(unittest.TestCase):
+    """gsplat's launch_intersect_tile_kernels (IntersectTile.cu, unmodified): its helpers (chunk, bits_for_count,
+    ceil_div), its loop over devices, its type dispatch, its early return and its assert, read into the host IR; the
+    op running gsplat's two passes (counting, then the intersections' ids) gives the package's outputs, bit for bit,
+    as the package run with the values the launcher computes."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import torch
+            if not torch.backends.mps.is_available():
+                raise unittest.SkipTest('no Apple GPU (PyTorch MPS)')
+        except ImportError:
+            raise unittest.SkipTest('PyTorch required for the Apple GPU tests')
+        from differential import matrix
+        from frontends import corpus, host_ir
+        from frontends.c_import import import_source
+        from qpel import compile_program
+        from qpel_ir import Lowering, validate
+        cls.work = tempfile.TemporaryDirectory(prefix='qpel-host-ir-intersect-')
+        work = Path(cls.work.name)
+        entry = next(e for e in corpus.entries() if e['source'] == INTERSECT)
+        include = [corpus.CORPUS/i for i in entry['include']]
+        program, _ = import_source(corpus.CORPUS/INTERSECT, plan=intersect_plan(), include=include,
+                                   defines=corpus.build_defines(entry), kernels=['intersect_tile_kernel'])
+        validate(program)
+        (work/'p.json').write_text(json.dumps(program))
+        compile_program(work/'p.json', work/'build')
+        cls.plan = Lowering(program).plan()
+        cls.host = matrix.load_host(work/'build/package/generated')
+        cls.ir = read_intersect()
+        cls.op = load(host_ir.generate(cls.ir, {'intersect_tile_kernel': {'package': work/'build/package'}}, work/'ops.py'),
+                      'gsplat_intersect_ops')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def by_hand(self, data, images, n, tw, th, cum=None):
+        """The package run with what the launcher computes: one device, so one chunk of every gaussian."""
+        from differential import metal
+        from differential.simulate import Case
+        n_tiles = tw * th
+        values = {'offset': 0, 'packed': 0, 'I': images, 'N': n, 'nnz': 0, 'tile_size': 16, 'tile_width': tw,
+                  'tile_height': th, 'tile_n_bits': bits_for_count(n_tiles), 'image_n_bits': bits_for_count(images),
+                  'key_start': 0, 'key_end': images * n_tiles}
+        inputs = {k: data[k] for k in ('means2d', 'radii', 'depths', 'conics', 'opacities', 'image_ids', 'gaussian_ids')}
+        total = 1
+        omit = ['tile_mask']
+        if cum is None:
+            omit += ['cum_tiles_per_gauss', 'isect_ids', 'flatten_ids']
+        else:
+            inputs['cum_tiles_per_gauss'] = cum
+            total = int(cum[-1])
+            omit += ['tiles_per_gauss']
+        case = Case({'gaussians': (images * n, 1, 1), 'tiles': (images * n_tiles, 1, 1), 'isects': (max(total, 1), 1, 1)},
+                    inputs, values, omit=omit)
+        optional = {r['name'] for r in self.plan['resources'] if r.get('optional')}
+        case.omit &= optional
+        return metal.run_generated(self.host, self.plan, case)
+
+    def test_both_passes(self):
+        import numpy as np
+        import torch
+        from test_gsplat_intersect import scene, scenes
+        for seed, (label, images, width, height, n, masked, away) in enumerate(scenes()):
+            if masked:
+                continue  # the launcher passes no tile mask
+            with self.subTest(label):
+                _, data, settings, _ = scene(seed, images, width, height, n, False, away)
+                tw, th = settings['tile_width'], settings['tile_height']
+
+                def mps(name, shape, dtype):
+                    return torch.from_numpy(np.ascontiguousarray(data[name]).copy()).view(dtype).reshape(shape).to('mps')
+                args = dict(means2d=mps('means2d', (images, n, 2), torch.float32), radii=mps('radii', (images, n, 2), torch.int32),
+                            depths=mps('depths', (images, n), torch.float32), conics=mps('conics', (images, n, 3), torch.float32),
+                            opacities=mps('opacities', (images, n), torch.float32), image_ids=None, gaussian_ids=None,
+                            I=images, tile_size=16, tile_width=tw, tile_height=th, cum_tiles_per_gauss=None)
+                tiles = torch.zeros((images, n), dtype=torch.int32, device='mps')
+                self.op.launch_intersect_tile_kernels(**args, tiles_per_gauss=tiles, isect_ids=None, flatten_ids=None)
+                want = self.by_hand(data, images, n, tw, th)
+                np.testing.assert_array_equal(tiles.cpu().numpy().reshape(-1), want['tiles_per_gauss'].view(np.int32)[:images * n])
+                cum = np.cumsum(tiles.cpu().numpy().reshape(-1).astype(np.int64))
+                total = int(cum[-1])
+                if not total:
+                    continue
+                isect_ids = torch.empty(total, dtype=torch.int64, device='mps')
+                flatten_ids = torch.empty(total, dtype=torch.int32, device='mps')
+                self.op.launch_intersect_tile_kernels(**dict(args, cum_tiles_per_gauss=torch.from_numpy(cum).to('mps')),
+                                                      tiles_per_gauss=None, isect_ids=isect_ids, flatten_ids=flatten_ids)
+                want = self.by_hand(data, images, n, tw, th, cum)
+                np.testing.assert_array_equal(isect_ids.cpu().numpy(), want['isect_ids'].view(np.int64)[:total])
+                np.testing.assert_array_equal(flatten_ids.cpu().numpy(), want['flatten_ids'].view(np.int32)[:total])
+
+    def test_nothing_to_do_returns(self):
+        """No gaussians: the launcher returns before its launch, which would refuse the float radii."""
+        import torch
+        empty = torch.empty((1, 0, 2), dtype=torch.float32, device='mps')
+        self.op.launch_intersect_tile_kernels(empty, torch.empty((1, 0, 2), dtype=torch.float32, device='mps'),
+                                              torch.empty((1, 0), dtype=torch.float32, device='mps'), None, None, None, None,
+                                              1, 16, 2, 2, None, None, None, None)
+
+    def test_the_assert(self):
+        import torch
+        z = torch.zeros((1, 1, 2), dtype=torch.float32, device='mps')
+        with self.assertRaisesRegex(ValueError, r'Assertion failed: image_n_bits \+ tile_n_bits <= 32'):
+            self.op.launch_intersect_tile_kernels(z, torch.zeros((1, 1, 2), dtype=torch.int32, device='mps'),
+                                                  torch.zeros((1, 1), dtype=torch.float32, device='mps'), None, None, None, None,
+                                                  1 << 20, 16, 1 << 7, 1 << 7, None, None, None, None)
 
 
 if __name__ == '__main__':

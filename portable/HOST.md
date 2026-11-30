@@ -20,7 +20,13 @@ Statements:
 
 - `let name: type = expr`: tensor queries (`dim()`, `size(i)` with negative `i`, `numel()`, `has_value()`),
   integer arithmetic with C++'s conversions, comparisons, `?:`.
-- `set name = expr`: a later assignment, such as a dispatch's result.
+- `let name: type` without a value: a local declared before it is assigned (`int64_t offset, count;`).
+- `set name = expr`: an assignment, compound ones too (`+=`, computed in C++'s type for them), and a dispatch's result.
+- `unpack names, types = expr`: `std::tie(a, b) = f(...)`, a tuple's values converted to the locals' types.
+- `for name: type in begin..end, body`: `for (auto i : c10::irange(n))`. `c10::cuda::device_count()` is 1, so a
+  launcher's loop over devices runs once, its one chunk every element.
+- `return [expr]`; `do expr`: a call of a host function for its effect.
+- `check`, from `assert(x)` too, as Apple's C library or glibc writes it (its message `Assertion failed: x`).
 - `check expr, message`: `TORCH_CHECK` and `TORCH_CHECK_VALUE`; `error message`: `AT_ERROR`. Both raise
   `ValueError` with the message in the generated host. As in C++, the message is computed only when the check fails.
 - `if expr, then, else`: a run-time choice, among template instantiations too (`if (tile_size == 16) ...
@@ -37,6 +43,16 @@ Statements:
   runs on PyTorch's MPS device in order.
 
 Statements run in order; launches on the one stream are ordered as CUDA orders them.
+
+The host functions a launcher calls (gsplat's `chunk`, `bits_for_count`, `ceil_div`) are read once into the IR's
+`functions`, `{key: {'name', 'parameters', 'returns', 'body'}}`, and called with `['call', key, [args]]`; they
+return integers or tuples of them (`std::make_tuple`). `std::min`, `std::max` and `std::bit_width` are builtins.
+A type dispatch (`AT_DISPATCH_FLOATING_TYPES`, which qpel's stand-in instantiates for float) is the lambda it calls
+immediately; its `using scalar_t = float` is already in the AST's types, and `data_ptr<scalar_t>` checks the dtype.
+A stream local and `merge_streams()` (gsplat's join of its per-device streams) are the op host's: one queue, in order.
+An inlined lambda may return only as its last statement, and takes no arguments. In the generated Python a C++ name
+that is a Python keyword or builtin, or starts with `_` (the op's own temporaries), gets a trailing `_`; so may the op's
+keyword arguments.
 
 ## Lowering
 
@@ -68,16 +84,30 @@ How a launch reaches the package:
 - every other shape comes from a buffer it sizes, as `qpel torch-op` derives it;
 - the block must be the one the package was built for, and so must the dynamic shared memory, which must also fit what the launcher opted in to;
 - an optional output left out (None) is left out of the package's run (`omit`);
-- only packages launched over `groups` are bound, since only their grid is the launch's.
+- a package over `groups` takes the launch's grid as its grid shape; one over threads (one thread per element of its
+  grid's shape, in blocks) must run the launch's grid: `ceil(shape / block)` in each dimension equals it;
+- a buffer the kernel never tests for null, which the launch passes null (gsplat's ids of packed inputs when unpacked),
+  is bound to zeros of its extent, which the original's threads never read; an output so passed is written and dropped.
+  A misuse that would fault in CUDA (a packed call without its ids) computes on those zeros instead.
 
 clang's unit is parsed afresh for the host IR, because the kernel importer rewrites the cached one in place.
 The PyTorch stand-in's `TORCH_CHECK`, `TORCH_CHECK_VALUE` and `AT_ERROR` (frontends/include/libraries/torch/extension.h)
 are calls of `qpel_host_check` and `qpel_host_error`, which the reader turns into checks with their messages.
 
+## Second slice (done)
+
+gsplat's `launch_intersect_tile_kernels` (IntersectTile.cu, unmodified): its helpers, its loop over devices, its type
+dispatch, its early return and its assert read into the host IR. Its PyTorch op, given a package of
+`intersect_tile_kernel` alone (the counting plan without its scan), runs both of gsplat's passes, counting each
+gaussian's tiles and then writing the intersections' ids, bit for bit as the package run with the values the
+launcher computes; with nothing to intersect it returns, and the assert raises (tests/test_host_ir.py).
+
 Not yet:
 
-- several launches per function, with tensors allocated between them (`at::empty`, `cudaMallocAsync`);
+- several launches per function, with tensors allocated between them (`at::empty`, `cudaMallocAsync`), and CUB's
+  device-wide scan and sort as library stages (gsplat's `intersect_tile_kernels_privateuseone`);
+- a launch inside a called host function;
 - memsets and copies, events and stream waits;
 - CUDA graphs (llama.cpp);
-- dispatch over several parameters or over types;
+- dispatch over several parameters, or over several types (the stand-in instantiates float alone);
 - hosts in C++ (CUDA runtime) and metal-cpp.
