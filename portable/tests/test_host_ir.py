@@ -243,5 +243,149 @@ class AppleGPU(unittest.TestCase):
             self.op.launch_rasterize_to_pixels_3dgs_fwd_kernel(**args)
 
 
+INTERSECT = 'gsplat/gsplat/cuda/csrc/IntersectTile.cu'
+
+
+def intersect_plan():
+    """gsplat's tile intersection kernel alone, as launch_intersect_tile_kernels launches it: the counting pass's
+    plan (corpus/gsplat/plans/intersect_tile_count) without its scan, the intersections' ids outputs sized by their
+    own shape."""
+    plan = json.loads((HERE/'corpus/gsplat/plans/intersect_tile_count.plan.json').read_text())
+    renamed = {'unused_isect_ids': 'isect_ids', 'unused_flatten_ids': 'flatten_ids'}
+    resources = []
+    for r in plan['resources']:
+        if r['name'] == 'cumsum':
+            continue
+        r = dict(r, name=renamed.get(r['name'], r['name']))
+        if r['name'] in ('isect_ids', 'flatten_ids'):
+            r.update(kind='output', extent='isects')
+        resources.append(r)
+    resources.append({'name': 'isects', 'kind': 'shape', 'type': 'shape3', 'extent': None})
+    stage = dict(plan['stages'][0], bindings=[dict(b, resource=renamed.get(b['resource'], b['resource']))
+                                              for b in plan['stages'][0]['bindings']])
+    return dict(plan, module='gsplat_intersect_tile', resources=resources, stages=[stage])
+
+
+def bits_for_count(n):
+    return 0 if n <= 1 else (n - 1).bit_length()
+
+
+@unittest.skipUnless(shutil.which('clang++'), 'clang++ required')
+class IntersectLauncher(unittest.TestCase):
+    """gsplat's launch_intersect_tile_kernels (IntersectTile.cu, unmodified): its helpers (chunk, bits_for_count,
+    ceil_div), its loop over devices, its type dispatch, its early return and its assert, read into the host IR; the
+    op running gsplat's two passes (counting, then the intersections' ids) gives the package's outputs, bit for bit,
+    as the package run with the values the launcher computes."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import torch
+            if not torch.backends.mps.is_available():
+                raise unittest.SkipTest('no Apple GPU (PyTorch MPS)')
+        except ImportError:
+            raise unittest.SkipTest('PyTorch required for the Apple GPU tests')
+        from differential import matrix
+        from frontends import corpus, host_ir
+        from frontends.c_import import import_source
+        from qpel import compile_program
+        from qpel_ir import Lowering, validate
+        cls.work = tempfile.TemporaryDirectory(prefix='qpel-host-ir-intersect-')
+        work = Path(cls.work.name)
+        entry = next(e for e in corpus.entries() if e['source'] == INTERSECT)
+        include = [corpus.CORPUS/i for i in entry['include']]
+        program, _ = import_source(corpus.CORPUS/INTERSECT, plan=intersect_plan(), include=include,
+                                   defines=corpus.build_defines(entry), kernels=['intersect_tile_kernel'])
+        validate(program)
+        (work/'p.json').write_text(json.dumps(program))
+        compile_program(work/'p.json', work/'build')
+        cls.plan = Lowering(program).plan()
+        cls.host = matrix.load_host(work/'build/package/generated')
+        cls.ir = host_ir.read(corpus.CORPUS/INTERSECT, 'launch_intersect_tile_kernels', include, corpus.build_defines(entry))
+        cls.op = load(host_ir.generate(cls.ir, {'intersect_tile_kernel': {'package': work/'build/package'}}, work/'ops.py'),
+                      'gsplat_intersect_ops')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def test_read(self):
+        self.assertEqual(sorted(f['name'] for f in self.ir['functions'].values()),
+                         ['aligned_chunk', 'bits_for_count', 'ceil_div', 'chunk', 'device_count'])
+        self.assertEqual(len(list(launches(self.ir['body'] + [s for s in self.ir['body'] if 'for' in s][0]['body']))), 1)
+        self.assertNotIn(str(Path.home()), json.dumps(self.ir))
+
+    def by_hand(self, data, images, n, tw, th, cum=None):
+        """The package run with what the launcher computes: one device, so one chunk of every gaussian."""
+        from differential import metal
+        from differential.simulate import Case
+        n_tiles = tw * th
+        values = {'offset': 0, 'packed': 0, 'I': images, 'N': n, 'nnz': 0, 'tile_size': 16, 'tile_width': tw,
+                  'tile_height': th, 'tile_n_bits': bits_for_count(n_tiles), 'image_n_bits': bits_for_count(images),
+                  'key_start': 0, 'key_end': images * n_tiles}
+        inputs = {k: data[k] for k in ('means2d', 'radii', 'depths', 'conics', 'opacities', 'image_ids', 'gaussian_ids')}
+        total = 1
+        omit = ['tile_mask']
+        if cum is None:
+            omit += ['cum_tiles_per_gauss', 'isect_ids', 'flatten_ids']
+        else:
+            inputs['cum_tiles_per_gauss'] = cum
+            total = int(cum[-1])
+            omit += ['tiles_per_gauss']
+        case = Case({'gaussians': (images * n, 1, 1), 'tiles': (images * n_tiles, 1, 1), 'isects': (max(total, 1), 1, 1)},
+                    inputs, values, omit=omit)
+        optional = {r['name'] for r in self.plan['resources'] if r.get('optional')}
+        case.omit &= optional
+        return metal.run_generated(self.host, self.plan, case)
+
+    def test_both_passes(self):
+        import numpy as np
+        import torch
+        from test_gsplat_intersect import scene, scenes
+        for seed, (label, images, width, height, n, masked, away) in enumerate(scenes()):
+            if masked:
+                continue  # the launcher passes no tile mask
+            with self.subTest(label):
+                _, data, settings, _ = scene(seed, images, width, height, n, False, away)
+                tw, th = settings['tile_width'], settings['tile_height']
+
+                def mps(name, shape, dtype):
+                    return torch.from_numpy(np.ascontiguousarray(data[name]).copy()).view(dtype).reshape(shape).to('mps')
+                args = dict(means2d=mps('means2d', (images, n, 2), torch.float32), radii=mps('radii', (images, n, 2), torch.int32),
+                            depths=mps('depths', (images, n), torch.float32), conics=mps('conics', (images, n, 3), torch.float32),
+                            opacities=mps('opacities', (images, n), torch.float32), image_ids=None, gaussian_ids=None,
+                            I=images, tile_size=16, tile_width=tw, tile_height=th, cum_tiles_per_gauss=None)
+                tiles = torch.zeros((images, n), dtype=torch.int32, device='mps')
+                self.op.launch_intersect_tile_kernels(**args, tiles_per_gauss=tiles, isect_ids=None, flatten_ids=None)
+                want = self.by_hand(data, images, n, tw, th)
+                np.testing.assert_array_equal(tiles.cpu().numpy().reshape(-1), want['tiles_per_gauss'].view(np.int32)[:images * n])
+                cum = np.cumsum(tiles.cpu().numpy().reshape(-1).astype(np.int64))
+                total = int(cum[-1])
+                if not total:
+                    continue
+                isect_ids = torch.empty(total, dtype=torch.int64, device='mps')
+                flatten_ids = torch.empty(total, dtype=torch.int32, device='mps')
+                self.op.launch_intersect_tile_kernels(**dict(args, cum_tiles_per_gauss=torch.from_numpy(cum).to('mps')),
+                                                      tiles_per_gauss=None, isect_ids=isect_ids, flatten_ids=flatten_ids)
+                want = self.by_hand(data, images, n, tw, th, cum)
+                np.testing.assert_array_equal(isect_ids.cpu().numpy(), want['isect_ids'].view(np.int64)[:total])
+                np.testing.assert_array_equal(flatten_ids.cpu().numpy(), want['flatten_ids'].view(np.int32)[:total])
+
+    def test_nothing_to_do_returns(self):
+        import torch
+        empty = torch.empty((1, 0, 2), dtype=torch.float32, device='mps')
+        self.op.launch_intersect_tile_kernels(empty, torch.empty((1, 0, 2), dtype=torch.int32, device='mps'),
+                                              torch.empty((1, 0), dtype=torch.float32, device='mps'), None, None, None, None,
+                                              1, 16, 2, 2, None, None, None, None)
+
+    def test_the_assert(self):
+        import torch
+        z = torch.zeros((1, 1, 2), dtype=torch.float32, device='mps')
+        with self.assertRaisesRegex(ValueError, r'Assertion failed: image_n_bits \+ tile_n_bits <= 32'):
+            self.op.launch_intersect_tile_kernels(z, torch.zeros((1, 1, 2), dtype=torch.int32, device='mps'),
+                                                  torch.zeros((1, 1), dtype=torch.float32, device='mps'), None, None, None, None,
+                                                  1 << 20, 16, 1 << 7, 1 << 7, None, None, None, None)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

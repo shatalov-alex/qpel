@@ -82,6 +82,11 @@ older programs keep building.
   the rasterizer's cases bit for bit as the package run by hand, and raises the launcher's own errors
   (tests/test_host_ir.py). The PyTorch stand-in's `TORCH_CHECK`, `TORCH_CHECK_VALUE` and `AT_ERROR` became calls the
   host IR reads.
+- **The host IR, second slice**: the host functions a launcher calls (read once into the IR's functions, tuples
+  returned and unpacked with `std::tie`), assignments, `return`, `assert`, loops over `c10::irange` (one device on
+  Metal), a type dispatch's immediately called lambda, stream locals, integer launch grids, and packages over the
+  threads domain, whose grid the launch's must equal. gsplat's `launch_intersect_tile_kernels`, unmodified, runs both
+  of gsplat's passes (counting, then the intersections' ids) bit for bit as the package run by hand.
 
 ### Fixed
 - The wheel now ships frontends/coalesced.py and frontends/soft_double.py.
