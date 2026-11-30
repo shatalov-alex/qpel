@@ -31,6 +31,7 @@ division, the launch through a built qpel package's Metal host. A launch of an i
 was built for raises."""
 from pathlib import Path
 import json
+import builtins
 import keyword
 import os
 import re
@@ -145,7 +146,7 @@ def _templates(unit):
                  any(c.get('kind') == 'CUDAHostAttr' for c in node.get('inner', ()))):  # host or __host__ __device__
             bodies[node['id']] = node
         if node.get('kind') in ('TypedefDecl', 'TypeAliasDecl') and integer_type(_type(node)):
-            typedefs[node['name']] = _type(node)
+            typedefs[node['name']] = _type(node) if typedefs.get(node['name'], _type(node)) == _type(node) else ''  # ambiguous
         for c in node.get('inner', ()) or ():
             visit(c)
     visit(unit)
@@ -203,6 +204,7 @@ class Reader:
         self.tensors = {p['name'] for p in self.parameters if p['kind'] != 'scalar'}
         self.names = {p['name'] for p in self.parameters}
         self.constants = []  # (T, v) of the std::integral_constant arguments of the enclosing lambda instances
+        self.lambda_depth = 0  # inlined lambdas being read: a return in them is not the function's
 
     # expressions
     def tensor(self, node):
@@ -291,7 +293,7 @@ class Reader:
                 if method == 'size':
                     return ['size', tensor, self.expr(node['inner'][1])]
                 if method.endswith('data_ptr'):
-                    found = re.search(r'([\w:]+)\s*\*\s*$', re.sub(r'\bconst\b', '', _type(node)).strip())
+                    found = re.fullmatch(r'(.*?)\s*\*', ' '.join(re.sub(r'\bconst\b', '', _type(node)).split()))
                     return ['data', tensor, found.group(1) if found else None]
                 return [method, tensor]
         if kind in ('CXXTemporaryObjectExpr', 'CXXConstructExpr', 'InitListExpr') and 'dim3' in _type(node):
@@ -352,7 +354,10 @@ class Reader:
 
     def lambda_body(self, method):
         body = next(c for c in method.get('inner', ()) if c.get('kind') == 'CompoundStmt')
+        if any(c.get('kind') == 'ParmVarDecl' for c in method.get('inner', ())):
+            raise HostError(f'a lambda with parameters{_where(method)}')
         self.constants.append(_constants(method))
+        self.lambda_depth += 1
         try:
             nodes = body.get('inner', ())
             out = []
@@ -369,6 +374,7 @@ class Reader:
                 out.extend(self.statement(n))
             return out
         finally:
+            self.lambda_depth -= 1
             self.constants.pop()
 
     def statement(self, node):
@@ -378,6 +384,10 @@ class Reader:
         if kind in ('NullStmt',):
             return []
         if kind == 'ReturnStmt':
+            if self.lambda_depth:
+                raise HostError(f'a return inside an inlined lambda, before its end{_where(node)}')
+            if node.get('inner') and _type(_strip(node['inner'][0])).strip() == 'void':  # return f(); of a void f
+                return self.statement(node['inner'][0]) + [{'return': None}]
             return [{'return': self.expr(node['inner'][0]) if node.get('inner') else None}]
         if kind == 'CXXForRangeStmt':
             return [self.range_for(node)]
@@ -435,28 +445,46 @@ class Reader:
                 return self.lambda_body(self.methods[member['referencedMemberDecl']])
             ref = member.get('referencedDecl', {})
             if ref.get('name') == 'operator()' and ref.get('id') in self.methods:  # [&] { ... }(): a type dispatch's case
+                if len(node['inner']) > 2:
+                    raise HostError(f'a lambda called with arguments{_where(node)}')
                 return self.lambda_body(self.methods[ref['id']])
         if kind == 'CUDAKernelCallExpr':
             return [self.launch(node)]
         raise HostError(f'{kind} is not a host IR statement yet{_where(node)}')
 
     def assertion(self, node):
-        """assert(x): `__builtin_expect(!(x), 0) ? __assert_rtn(..., "x") : (void)0`."""
-        condition, fail, _ = node['inner']
-        expect = _strip(condition)
-        while expect.get('kind') == 'ImplicitCastExpr':
-            expect = _strip(expect['inner'][0])
-        call = _strip(fail)
-        if expect.get('kind') != 'CallExpr' or (_callee(expect) or {}).get('name') != '__builtin_expect' or \
-                call.get('kind') != 'CallExpr' or (_callee(call) or {}).get('name') not in ('__assert_rtn', '__assert_fail'):
-            raise HostError(f'a conditional statement{_where(node)}')
-        negated = _strip(expect['inner'][1])
-        while negated.get('kind') == 'ImplicitCastExpr':
-            negated = _strip(negated['inner'][0])
-        if negated.get('kind') != 'UnaryOperator' or negated.get('opcode') != '!':
-            raise HostError(f'an assertion of another form{_where(node)}')
-        text = [json.loads(_strip(a)['value']) for a in call['inner'][1:] if _strip(a).get('kind') == 'StringLiteral']
-        return {'check': self.expr(negated['inner'][0]), 'message': ['Assertion failed: ' + (text[-1] if text else '')]}
+        """assert(x), as Apple's C library writes it, `__builtin_expect(!(x), 0) ? __assert_rtn(f, file, line, "x") : (void)0`,
+        or glibc's, `static_cast<bool>(x) ? void(0) : __assert_fail("x", file, line, f)`."""
+        condition, then, other = node['inner']
+
+        def bare(n):
+            n = _strip(n)
+            while n.get('kind') in ('ImplicitCastExpr', 'CXXStaticCastExpr', 'CXXFunctionalCastExpr') and n.get('inner') and \
+                    (n.get('kind') == 'ImplicitCastExpr' or n.get('castKind') in ('NoOp', 'IntegralToBoolean', 'ToVoid')):
+                n = _strip(n['inner'][0])
+            return n
+
+        def failing(n):
+            n = bare(n)
+            return n if n.get('kind') == 'CallExpr' and (_callee(n) or {}).get('name') in ('__assert_rtn', '__assert_fail') else None
+
+        def text(call, index):
+            found = [json.loads(_strip(a)['value']) for a in call['inner'][1:] if _strip(a).get('kind') == 'StringLiteral']
+            return 'Assertion failed: ' + (found[index] if found else '')
+        expect = bare(condition)
+        call = failing(then)
+        if call is not None and expect.get('kind') == 'CallExpr' and (_callee(expect) or {}).get('name') == '__builtin_expect':
+            negated = bare(expect['inner'][1])
+            if negated.get('kind') != 'UnaryOperator' or negated.get('opcode') != '!':
+                raise HostError(f'an assertion of another form{_where(node)}')
+            return {'check': self.expr(negated['inner'][0]), 'message': [text(call, -1)]}
+        call = failing(other)
+        if call is not None and bare(then).get('kind') in ('IntegerLiteral', 'CXXFunctionalCastExpr', 'CStyleCastExpr', 'ParenExpr'):
+            inner = _strip(condition)
+            if inner.get('kind') == 'CXXStaticCastExpr' and 'bool' in _type(inner):
+                inner = inner['inner'][0]
+            return {'check': ['cast', 'bool', self.expr(inner)], 'message': [text(call, 0)]}
+        raise HostError(f'a conditional statement{_where(node)}')
 
     def local(self, node):
         node = _strip(node)
@@ -749,9 +777,14 @@ def _scalar(v, t):
 '''
 
 
+RESERVED = set(dir(builtins)) | {'torch', 'Path', 'importlib'}
+
+
 def _identifier(name):
+    """A C++ name as a Python one. A keyword, a builtin, a module name of the op, or a name starting with `_` (the
+    generated code's own temporaries and helpers) gets a trailing `_`."""
     name = re.sub(r'\W', '_', name)
-    return name + '_' if keyword.iskeyword(name) else name
+    return name + '_' if keyword.iskeyword(name) or name in RESERVED or name.startswith('_') else name
 
 
 class Emitter:
@@ -808,7 +841,7 @@ class Emitter:
         if op == 'tuple':
             return '(' + ''.join(self.e(p) + ', ' for p in x[1:]) + ')'
         if op == 'call':
-            return f'_f_{_identifier(x[1])}(' + ', '.join(self.e(a) for a in x[2]) + ')'
+            return f'_f_{x[1]}(' + ', '.join(self.e(a) for a in x[2]) + ')'
         if op == 'builtin':
             name = {'min': 'min', 'max': 'max', 'bit_width': '_bit_width'}[x[1]]
             return f'{name}(' + ', '.join(self.e(a) for a in x[2:]) + ')'
@@ -873,7 +906,7 @@ class Emitter:
 
     @staticmethod
     def shared_name(kernel):
-        return '_limit_' + _identifier(kernel)
+        return '_limit_' + re.sub(r'\W', '_', kernel)
 
     def launch(self, s, depth):
         pad = '    ' * depth
@@ -915,7 +948,7 @@ class Emitter:
             r = resources[binding[param]]
             value = self.e(arg)
             if r['kind'] in ('input', 'inout', 'output'):
-                local = f'_a{n}_{_identifier(r["name"])}'  # the argument, computed once
+                local = f'_a{n}_{re.sub(r"[^A-Za-z0-9_]", "_", r["name"])}'  # the argument, computed once
                 lines.append(f'{local} = {value}')
                 tensors[r['name']] = value = local
                 dtype = BUFFER_TYPES[element(r['type'])]
@@ -977,7 +1010,7 @@ class Emitter:
                 raise HostError(f'{f["name"]} launches a kernel: launches inside called host functions are not in the host IR yet')
             self.lines, self.returns = [], f['returns']
             params = [_identifier(p['name']) for p in f['parameters']]
-            self.lines.append(f'def _f_{_identifier(key)}({", ".join(params)}):')
+            self.lines.append(f'def _f_{key}({", ".join(params)}):')
             self.lines.append(f'    """{f["name"]} of the host function\'s source."""')
             self.parameters(f['parameters'])
             self.block(f['body'], 1)

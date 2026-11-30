@@ -26,7 +26,7 @@ Statements:
 - `for name: type in begin..end, body`: `for (auto i : c10::irange(n))`. `c10::cuda::device_count()` is 1, so a
   launcher's loop over devices runs once, its one chunk every element.
 - `return [expr]`; `do expr`: a call of a host function for its effect.
-- `check`, from `assert(x)` too (its message `Assertion failed: x`).
+- `check`, from `assert(x)` too, as Apple's C library or glibc writes it (its message `Assertion failed: x`).
 - `check expr, message`: `TORCH_CHECK` and `TORCH_CHECK_VALUE`; `error message`: `AT_ERROR`. Both raise
   `ValueError` with the message in the generated host. As in C++, the message is computed only when the check fails.
 - `if expr, then, else`: a run-time choice, among template instantiations too (`if (tile_size == 16) ...
@@ -50,6 +50,9 @@ return integers or tuples of them (`std::make_tuple`). `std::min`, `std::max` an
 A type dispatch (`AT_DISPATCH_FLOATING_TYPES`, which qpel's stand-in instantiates for float) is the lambda it calls
 immediately; its `using scalar_t = float` is already in the AST's types, and `data_ptr<scalar_t>` checks the dtype.
 A stream local and `merge_streams()` (gsplat's join of its per-device streams) are the op host's: one queue, in order.
+An inlined lambda may return only as its last statement, and takes no arguments. In the generated Python a C++ name
+that is a Python keyword or builtin, or starts with `_` (the op's own temporaries), gets a trailing `_`; so may the op's
+keyword arguments.
 
 ## Lowering
 
@@ -85,6 +88,7 @@ How a launch reaches the package:
   grid's shape, in blocks) must run the launch's grid: `ceil(shape / block)` in each dimension equals it;
 - a buffer the kernel never tests for null, which the launch passes null (gsplat's ids of packed inputs when unpacked),
   is bound to zeros of its extent, which the original's threads never read; an output so passed is written and dropped.
+  A misuse that would fault in CUDA (a packed call without its ids) computes on those zeros instead.
 
 clang's unit is parsed afresh for the host IR, because the kernel importer rewrites the cached one in place.
 The PyTorch stand-in's `TORCH_CHECK`, `TORCH_CHECK_VALUE` and `AT_ERROR` (frontends/include/libraries/torch/extension.h)
@@ -105,5 +109,5 @@ Not yet:
 - a launch inside a called host function;
 - memsets and copies, events and stream waits;
 - CUDA graphs (llama.cpp);
-- dispatch over several parameters or over types;
+- dispatch over several parameters, or over several types (the stand-in instantiates float alone);
 - hosts in C++ (CUDA runtime) and metal-cpp.
