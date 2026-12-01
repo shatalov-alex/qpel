@@ -143,12 +143,17 @@ def generate(plan, shader):
     shapes = [r['name'] for r in resources if r['kind'] == 'shape']
     outputs = [r['name'] for r in resources if r['kind'] in ('output', 'inout')]
     values = [r['name'] for r in resources if r['kind'] == 'value']
+    written = [r['name'] for r in resources if r['kind'] == 'output']
     lines = [PRELUDE, 'SHADER_FILE = ' + repr(plan['module'] + '.metal'),
              'SHADER_SHA256 = ' + repr(hashlib.sha256(shader).hexdigest()), '',
-             'def run(inputs, shapes, values=None, *, device="mps", omit=()):',
+             'def run(inputs, shapes, values=None, *, device="mps", omit=(), initial=None):',
              '    """Inputs are tensors; shapes map names to (W,H,N); values are scalars; outputs are flat tensors.',
-             '    An optional input is left out by leaving it out of inputs, an optional output by naming it in omit."""',
+             '    An optional input is left out by leaving it out of inputs, an optional output by naming it in omit.',
+             '    An output named in initial starts from those values (in a copy), so what the kernels leave unwritten keeps them."""',
              '    values = {} if values is None else values',
+             '    initial = {} if initial is None else initial',
+             '    if not set(initial) <= set(' + repr(written) + ') or set(initial) & set(omit):',
+             '        raise ValueError("Initial values must name outputs that are not left out")',
              '    if not set(' + repr(required) + ') <= set(inputs) <= set(' + repr(inputs) + ') or set(shapes) != set(' + repr(shapes) + ') or set(values) != set(' + repr(values) + ') or not set(omit) <= set(' + repr(sorted(optional)) + '):',
              '        raise ValueError("Input/shape/value names do not match Pipeline")',
              '    present = {name: name not in omit and (name in inputs or name not in ' + repr(inputs) + ') for name in ' + repr(sorted(optional)) + '}',
@@ -195,7 +200,13 @@ def generate(plan, shader):
         elif r['kind'] not in ('input', 'inout'):
             allocate = 'zeros' if r['kind'] == 'zeroed' else 'empty'  # zeroed scratch starts at zero
             count = f"({_count(r)} if present[{name!r}] else 1)" if r.get('optional') else _count(r)
-            lines.append(f"    buffers[{name!r}] = torch.{allocate}({count}, device=device, dtype=torch.{BUFFER_TYPES[element(r['type'])]})")
+            line = f"    buffers[{name!r}] = torch.{allocate}({count}, device=device, dtype=torch.{BUFFER_TYPES[element(r['type'])]})"
+            if r['kind'] == 'output':
+                lines += [f'    if {name!r} in initial:',
+                          f"        buffers[{name!r}] = _input(initial[{name!r}], torch.{BUFFER_TYPES[element(r['type'])]}, {_count(r)}, device).clone()",
+                          '    else:', '    ' + line]
+            else:
+                lines.append(line)
     for r in resources:
         if r.get('optional'):  # its presence flag, bound after the kernel's parameters (qpel_ir presence_binding)
             lines.append(f"    buffers[{('present', r['name'])!r}] = torch.tensor([1 if present[{r['name']!r}] else 0], device=device, dtype=torch.int32)")

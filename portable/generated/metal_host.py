@@ -88,10 +88,14 @@ def _words(values, device):
 SHADER_FILE = 'components.metal'
 SHADER_SHA256 = 'ddba1187230e7cbceeafd928dd7bfd649d90db355d5de9f0c4212ec50a55eaab'
 
-def run(inputs, shapes, values=None, *, device="mps", omit=()):
+def run(inputs, shapes, values=None, *, device="mps", omit=(), initial=None):
     """Inputs are tensors; shapes map names to (W,H,N); values are scalars; outputs are flat tensors.
-    An optional input is left out by leaving it out of inputs, an optional output by naming it in omit."""
+    An optional input is left out by leaving it out of inputs, an optional output by naming it in omit.
+    An output named in initial starts from those values (in a copy), so what the kernels leave unwritten keeps them."""
     values = {} if values is None else values
+    initial = {} if initial is None else initial
+    if not set(initial) <= set(['labels', 'output']) or set(initial) & set(omit):
+        raise ValueError("Initial values must name outputs that are not left out")
     if not set(['mask']) <= set(inputs) <= set(['mask']) or set(shapes) != set(['shape']) or set(values) != set([]) or not set(omit) <= set([]):
         raise ValueError("Input/shape/value names do not match Pipeline")
     present = {name: name not in omit and (name in inputs or name not in ['mask']) for name in []}
@@ -107,8 +111,14 @@ def run(inputs, shapes, values=None, *, device="mps", omit=()):
     buffers['parent'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
     buffers['counts'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
     buffers['shape'] = torch.tensor([*dims['shape'], 0], device=device, dtype=torch.int32)
-    buffers['labels'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
-    buffers['output'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
+    if 'labels' in initial:
+        buffers['labels'] = _input(initial['labels'], torch.int32, sizes['shape'], device).clone()
+    else:
+        buffers['labels'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
+    if 'output' in initial:
+        buffers['output'] = _input(initial['output'], torch.int32, sizes['shape'], device).clone()
+    else:
+        buffers['output'] = torch.empty(sizes['shape'], device=device, dtype=torch.int32)
     getattr(lib, 'initialize')(buffers['mask'], buffers['parent'], buffers['counts'], buffers['shape'], threads=sizes['shape'], group_size=128)
     torch.mps.synchronize()
     getattr(lib, 'merge')(buffers['mask'], buffers['parent'], buffers['counts'], buffers['shape'], threads=sizes['shape'], group_size=128)

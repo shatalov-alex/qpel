@@ -76,11 +76,15 @@ def _value(value, kind):
 SHADER_FILE = 'components.cu'
 SHADER_SHA256 = '0e912e9056a6cc4ff89ee2f24fbb51249f450623096fb30a7297362efab0103d'
 
-def run(inputs, shapes, values=None, *, device=0, omit=()):
+def run(inputs, shapes, values=None, *, device=0, omit=(), initial=None):
     """CuPy arrays in/out; shapes are (W,H,N); values are scalars; each stage completes before the next.
     An optional input is left out by leaving it out of inputs, an optional output by naming it in omit:
-    the kernel receives a null pointer."""
+    the kernel receives a null pointer. An output named in initial starts from those values (in a copy),
+    so what the kernels leave unwritten keeps them."""
     values = {} if values is None else values
+    initial = {} if initial is None else initial
+    if not set(initial) <= set(['labels', 'output']) or set(initial) & set(omit):
+        raise ValueError("Initial values must name outputs that are not left out")
     if type(device) is not int or device < 0:
         raise ValueError("CUDA device must be a nonnegative integer")
     if not set(['mask']) <= set(inputs) <= set(['mask']) or set(shapes) != set(['shape']) or set(values) != set([]) or not set(omit) <= set([]):
@@ -91,14 +95,22 @@ def run(inputs, shapes, values=None, *, device=0, omit=()):
     value = inputs['mask']
     if not isinstance(value, cp.ndarray) or value.device.id != device or value.dtype != cp.uint8 or value.size != sizes['shape']:
         raise ValueError("Input device, dtype or element count does not match Pipeline")
+    if 'labels' in initial:
+        value = initial['labels']
+        if not isinstance(value, cp.ndarray) or value.device.id != device or value.dtype != cp.int32 or value.size != sizes['shape']:
+            raise ValueError("Initial values' device, dtype or element count does not match Pipeline")
+    if 'output' in initial:
+        value = initial['output']
+        if not isinstance(value, cp.ndarray) or value.device.id != device or value.dtype != cp.int32 or value.size != sizes['shape']:
+            raise ValueError("Initial values' device, dtype or element count does not match Pipeline")
     with cp.cuda.Device(device):
         stream = cp.cuda.get_current_stream()
         lib = _library(device)
         buffers['mask'] = cp.ascontiguousarray(inputs['mask']).reshape(-1)
         buffers['parent'] = cp.empty(sizes['shape'], dtype=cp.int32)
         buffers['counts'] = cp.empty(sizes['shape'], dtype=cp.int32)
-        buffers['labels'] = cp.empty(sizes['shape'], dtype=cp.int32)
-        buffers['output'] = cp.empty(sizes['shape'], dtype=cp.int32)
+        buffers['labels'] = cp.array(initial['labels'], copy=True, order="C").reshape(-1) if 'labels' in initial else cp.empty(sizes['shape'], dtype=cp.int32)
+        buffers['output'] = cp.array(initial['output'], copy=True, order="C").reshape(-1) if 'output' in initial else cp.empty(sizes['shape'], dtype=cp.int32)
         lib.get_function('initialize')(((sizes['shape'] + 127) // 128,), (128,), (buffers['mask'], buffers['parent'], buffers['counts'], buffers['shape'],), stream=stream)
         stream.synchronize()
         lib.get_function('merge')(((sizes['shape'] + 127) // 128,), (128,), (buffers['mask'], buffers['parent'], buffers['counts'], buffers['shape'],), stream=stream)

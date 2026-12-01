@@ -118,12 +118,122 @@ class Semantics(unittest.TestCase):
                 module.h(0, 7)  # 0 - 1 in u64, then i64: -1; 250 + 10 in u8: 4; i8 126, 127, then -128
             self.assertIsNone(module.h(0, 1))  # the return leaves the function from inside the loop
 
+    def test_continue_and_break(self):
+        from frontends import host_ir
+        i = ['name', 'i']
+        ir = {'function': 'c', 'source': 'c.cu', 'parameters': [],
+              'body': [{'let': 'seen', 'type': 'i32', 'value': ['int', 0, 'i32']},
+                       {'for': 'i', 'type': 'i32', 'begin': ['int', 0, 'i64'], 'end': ['int', 9, 'i64'],
+                        'body': [{'if': ['binary', '==', i, ['int', 1, 'i32'], 'bool'], 'then': [{'continue': None}], 'else': []},
+                                 {'if': ['binary', '==', i, ['int', 4, 'i32'], 'bool'], 'then': [{'break': None}], 'else': []},
+                                 {'set': 'seen', 'value': ['binary', '+', ['binary', '*', ['name', 'seen'], ['int', 10, 'i32'], 'i32'],
+                                                            i, 'i32']}]},
+                       {'error': ['seen=', ['name', 'seen']]}]}
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                import torch  # noqa: F401
+            except ImportError:
+                unavailable(self, 'gpu', 'PyTorch required')
+            module = load(host_ir.generate(ir, {}, Path(work)/'op.py'), 'loop_op')
+            with self.assertRaisesRegex(ValueError, '^seen=23$'):  # 0, (1 skipped), 2, 3, then the break at 4
+                module.c()
+
+    def test_memory(self):
+        """Pointers as views to the end of their allocation, host memory and vectors as lists: C++'s out-of-bounds
+        reads and writes raise."""
+        from frontends import host_ir
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                import torch
+            except ImportError:
+                unavailable(self, 'gpu', 'PyTorch required')
+            m = load(host_ir.generate({'function': 'f', 'source': 'f.cu', 'parameters': [], 'body': []}, {},
+                                      Path(work)/'op.py'), 'memory_op')
+            t = torch.arange(6, dtype=torch.int64)
+            end = m._offset(t, 6, torch.int64)  # one past the end
+            self.assertEqual(end.numel(), 0)
+            self.assertEqual(m._offset(end, -2, torch.int64).tolist(), [4, 5])
+            self.assertEqual(m._offset(t[1:3], 1, torch.int64).tolist(), [2, 3, 4, 5])  # the rest of the allocation
+            for bad in (7, -1):
+                with self.assertRaisesRegex(IndexError, 'outside its allocation'):
+                    m._offset(t, bad, torch.int64)
+            for p, message in ((None, 'a null pointer'), ([0], 'host memory')):
+                with self.assertRaisesRegex(ValueError, message):
+                    m._offset(p, 1, torch.int64)
+            with self.assertRaisesRegex(ValueError, 'in torch.int32 elements on a torch.int64'):
+                m._offset(t, 1, torch.int32)
+            self.assertEqual(m._to_host(m._offset(t, 5, torch.int64), 8, torch.int64), [5])
+            self.assertEqual(m._to_host(t, 8, torch.int32), [0, 0])
+            with self.assertRaisesRegex(IndexError, 'reads 16 bytes of 8'):
+                m._to_host(m._offset(t, 5, torch.int64), 16, torch.int64)
+            v = m._vector(2, 0)
+            m._put(v, 1, 9)
+            self.assertEqual(v, [0, 9])
+            for i in (2, -1):
+                with self.assertRaisesRegex(IndexError, 'of 2'):
+                    m._at(v, i)
+            with self.assertRaisesRegex(ValueError, 'indexes device memory'):
+                m._at(t, 0)
+            with self.assertRaisesRegex(IndexError, 'to element 1'):
+                m._put_all(v, 1, [1, 2])
+            with self.assertRaisesRegex(ValueError, 'not a whole number'):
+                m._alloc(6, torch.int64, 'host')
+            self.assertEqual(m._alloc(16, torch.int64, 'host'), [0, 0])
+            with self.assertRaisesRegex(IndexError, 'has 6 elements, the library call takes 7'):
+                m._span(t, 7, torch.int64, 'keys')
+            with self.assertRaisesRegex(ValueError, 'a tensor of shape'):
+                m._new('empty', [-1], t, None)
+            self.assertEqual(m._new('zeros', [2], t, torch.int32).dtype, torch.int32)
+            with self.assertRaisesRegex(ValueError, 'non-contiguous'):
+                m._to_host(t.view(2, 3).t(), 8, torch.int64)
+            if torch.backends.mps.is_available():  # an output's starting values: the memory, zeros past its end
+                d = t.to('mps')
+                self.assertEqual(m._seed(d, 'o', torch.int64, 8).tolist(), [0, 1, 2, 3, 4, 5, 0, 0])
+                self.assertEqual(m._seed(m._offset(d, 4, torch.int64), 'o', torch.int64, 1).tolist(), [4])
+
 
 REFUSED = r"""
 #include <cuda_runtime.h>
-namespace at { struct Tensor { template <class T> T* data_ptr() const; }; }
+#include <vector>
+namespace at { struct TensorOptions {};
+               struct Tensor { template <class T> T* data_ptr() const; TensorOptions options() const; };
+               Tensor zeros_like(const Tensor&, TensorOptions = {}); }
+void vector_copy(int n) { std::vector<long> a(n, 0); std::vector<long> b(a); }
+int pick(int i) { return i; }
+void index_call(int n) { std::vector<long> v(n, 0); v[pick(0)] += 1; }
+struct S { int a; };
+void alloc_struct(int n) { S* p = nullptr; (void)cudaMallocAsync(&p, 8, 0); }
+void pointer_order(at::Tensor x, at::Tensor y) { bool b = x.data_ptr<float>() < y.data_ptr<float>(); }
+void null_compare(at::Tensor x) { bool a = x.data_ptr<float>() != nullptr; bool b = nullptr == x.data_ptr<float>(); }
+void like_other(at::Tensor a, at::Tensor b) { at::Tensor c = at::zeros_like(a, b.options()); }
 __global__ void k(float* x) {}
 void pointer_arithmetic(at::Tensor x, int n) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>() + n); }
+void pointer_difference(at::Tensor x, at::Tensor y) { long d = x.data_ptr<float>() - y.data_ptr<float>(); }
+void copy_to_device(at::Tensor x, at::Tensor y) { (void)cudaMemcpyAsync(x.data_ptr<float>(), y.data_ptr<float>(), 8, cudaMemcpyHostToDevice, 0); }
+void loop_do(int n) { do { n -= 1; } while (n > 0); }
+void launch_do(at::Tensor x) { do { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); } while (false); }
+namespace cub { struct DeviceMergeSort { template <typename... A> static cudaError_t SortPairs(A...);
+                                         template <typename... A> static cudaError_t StableSortPairs(A...); };
+                struct DeviceScan { template <typename... A> static cudaError_t InclusiveSum(A...);
+                                    template <typename... A> static cudaError_t ExclusiveSum(A...); }; }
+namespace cuda { namespace std { template <class T> struct less {}; template <class T> struct greater {}; } }
+#define WRAPPED(f, ...) do { size_t bytes = 0; void* temp = nullptr; (void)f(temp, bytes, __VA_ARGS__, (cudaStream_t)0); \
+    (void)cudaMallocAsync(&temp, bytes, 0); (void)f(temp, bytes, __VA_ARGS__, (cudaStream_t)0); (void)cudaFreeAsync(temp, 0); } while (false)
+void sort_greater(at::Tensor k, at::Tensor v, long n) {
+    WRAPPED(cub::DeviceMergeSort::SortPairs, k.data_ptr<long long>(), v.data_ptr<int>(), n, ::cuda::std::greater<long long>{});
+}
+void sort_less(at::Tensor k, at::Tensor v, long n) {
+    WRAPPED(cub::DeviceMergeSort::SortPairs, k.data_ptr<long long>(), v.data_ptr<int>(), n, ::cuda::std::less<long long>{});
+}
+void stable_sort(at::Tensor k, at::Tensor v, long n) {
+    WRAPPED(cub::DeviceMergeSort::StableSortPairs, k.data_ptr<long long>(), v.data_ptr<int>(), n, ::cuda::std::less<long long>{});
+}
+void exclusive_scan(at::Tensor a, at::Tensor b, long n) { WRAPPED(cub::DeviceScan::ExclusiveSum, a.data_ptr<int>(), b.data_ptr<long long>(), n); }
+void scan_resized(at::Tensor a, at::Tensor b, long n) {
+    do { size_t bytes = 0; void* temp = nullptr; (void)cub::DeviceScan::InclusiveSum(temp, bytes, a.data_ptr<int>(), b.data_ptr<long long>(), n, (cudaStream_t)0);
+         (void)cudaMallocAsync(&temp, bytes, 0);
+         (void)cub::DeviceScan::InclusiveSum(temp, bytes, a.data_ptr<int>(), b.data_ptr<long long>(), n - 1, (cudaStream_t)0); } while (false);
+}
 void void_memset(at::Tensor x) { (void)cudaMemsetAsync(x.data_ptr<float>(), 0, 4, 0); }
 void opt_in_success(at::Tensor x) {
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 4) == cudaSuccess) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); }
@@ -163,7 +273,12 @@ class Refused(unittest.TestCase):
 
     def test_refused(self):
         from frontends import host_ir
-        for function, message in (('pointer_arithmetic', r'\+ on float \*'), ('void_memset', r'\(void\) of CallExpr cudaMemsetAsync'),
+        for function, message in (('pointer_difference', '- of pointers'), ('void_memset', r'\(void\) of CallExpr cudaMemsetAsync'),
+                                  ('copy_to_device', 'cudaMemcpyHostToDevice: only copies to the host'), ('loop_do', 'a do loop'),
+                                  ('launch_do', "CUDAKernelCallExpr in a do block"), ('vector_copy', 'a vector built from'),
+                                  ('index_call', 'called twice'), ('alloc_struct', 'cudaMallocAsync of S elements'),
+                                  ('pointer_order', '< of pointers'),
+                                  ('sort_greater', 'only by less of its keys'), ('scan_resized', 'sized with other arguments'),
                                   ('opt_in_success', '!= cudaSuccess'), ('opt_in_guarding_launch', 'guarding more than an error'),
                                   ('if_init', 'initializer'), ('lambda_return', 'return inside an inlined lambda'),
                                   ('lambda_arguments', 'lambda (with parameters|called with arguments)')):
@@ -176,6 +291,17 @@ class Refused(unittest.TestCase):
                          [{'do': ['call', 'done_0', []]}, {'return': None}])
         launch = host_ir.read(self.source, 'unsigned_storage', [], [])['body'][0]
         self.assertEqual(launch['arguments'], [['data', 'x', 'unsigned int']])
+        launch = host_ir.read(self.source, 'pointer_arithmetic', [], [])['body'][0]
+        self.assertEqual(launch['arguments'], [['offset', ['data', 'x', 'float'], ['cast', 'i64', ['name', 'n']], 'float']])
+        stage = host_ir.read(self.source, 'sort_less', [], [])['body'][0]
+        self.assertEqual((stage['library'], stage['types'], stage['compare'], host_ir.library_key(stage)),
+                         ('cub::DeviceMergeSort::SortPairs', ['i64', 'i32'], 'less', 'cub::DeviceMergeSort::SortPairs<i64, i32, less>'))
+        for function, key in (('stable_sort', 'cub::DeviceMergeSort::StableSortPairs<i64, i32, less>'),
+                              ('exclusive_scan', 'cub::DeviceScan::ExclusiveSum<i32, i64>')):
+            self.assertEqual(host_ir.library_key(host_ir.read(self.source, function, [], [])['body'][0]), key)
+        tests = [s['value'] for s in host_ir.read(self.source, 'null_compare', [], [])['body']]
+        self.assertEqual(tests, [['nonnull', ['data', 'x', 'float']], ['unary', '!', ['nonnull', ['data', 'x', 'float']], 'bool']])
+        self.assertEqual(host_ir.read(self.source, 'like_other', [], [])['body'][0]['value'], ['new', 'zeros', None, 'a', ['of', 'b']])
         check = host_ir.read(self.source, 'glibc_style', [], [])['body'][0]
         self.assertEqual(check['message'], ['Assertion failed: n > 0'])
         self.assertEqual(check['check'][:2], ['cast', 'bool'])
@@ -430,13 +556,15 @@ class IntersectLauncher(unittest.TestCase):
                 total = int(cum[-1])
                 if not total:
                     continue
-                isect_ids = torch.empty(total, dtype=torch.int64, device='mps')
-                flatten_ids = torch.empty(total, dtype=torch.int32, device='mps')
+                # three elements more than the kernel writes: they keep their values, as in CUDA
+                isect_ids = torch.full((total + 3,), -7, dtype=torch.int64, device='mps')
+                flatten_ids = torch.full((total + 3,), -7, dtype=torch.int32, device='mps')
                 self.op.launch_intersect_tile_kernels(**dict(args, cum_tiles_per_gauss=torch.from_numpy(cum).to('mps')),
                                                       tiles_per_gauss=None, isect_ids=isect_ids, flatten_ids=flatten_ids)
                 want = self.by_hand(data, images, n, tw, th, cum)
-                np.testing.assert_array_equal(isect_ids.cpu().numpy(), want['isect_ids'].view(np.int64)[:total])
-                np.testing.assert_array_equal(flatten_ids.cpu().numpy(), want['flatten_ids'].view(np.int32)[:total])
+                np.testing.assert_array_equal(isect_ids.cpu().numpy()[:total], want['isect_ids'].view(np.int64)[:total])
+                np.testing.assert_array_equal(flatten_ids.cpu().numpy()[:total], want['flatten_ids'].view(np.int32)[:total])
+                self.assertEqual(isect_ids[total:].tolist() + flatten_ids[total:].tolist(), [-7] * 6)
 
     def test_nothing_to_do_returns(self):
         """No gaussians: the launcher returns before its launch, which would refuse the float radii."""
@@ -453,6 +581,159 @@ class IntersectLauncher(unittest.TestCase):
             self.op.launch_intersect_tile_kernels(z, torch.zeros((1, 1, 2), dtype=torch.int32, device='mps'),
                                                   torch.zeros((1, 1), dtype=torch.float32, device='mps'), None, None, None, None,
                                                   1 << 20, 16, 1 << 7, 1 << 7, None, None, None, None)
+
+
+PIPELINE = 'intersect_tile_kernels_privateuseone'
+
+
+def add_counts_plan():
+    """gsplat's add_counts_kernel: a device's counts added into tiles_per_gauss, one thread per gaussian."""
+    return {'schema': 2, 'module': 'gsplat_add_counts',
+            'resources': [{'name': 'gaussians', 'kind': 'shape', 'type': 'shape3', 'extent': None},
+                          {'name': 'local_counts', 'kind': 'input', 'type': 'buffer<i32, read>', 'extent': 'gaussians'},
+                          {'name': 'tiles_per_gauss', 'kind': 'inout', 'type': 'buffer<i32, atomic>', 'extent': 'gaussians'}],
+            'stages': [{'kernel': 'add_counts_kernel', 'grid': 'gaussians', 'blockSize': 256, 'completionBarrier': True,
+                        'bindings': [{'parameter': 'count', 'resource': 'gaussians'},
+                                     {'parameter': 'local_counts', 'resource': 'local_counts'},
+                                     {'parameter': 'tiles_per_gauss', 'resource': 'tiles_per_gauss'}]}]}
+
+
+def read_pipeline():
+    from frontends import corpus, host_ir
+    entry = next(e for e in corpus.entries() if e['source'] == INTERSECT)
+    return host_ir.read(corpus.CORPUS/INTERSECT, PIPELINE, [corpus.CORPUS/i for i in entry['include']],
+                        corpus.build_defines(entry))
+
+
+def walk(body):
+    for s in body:
+        yield s
+        for key in ('then', 'else', 'body'):
+            yield from walk(s.get(key, ()))
+
+
+@unittest.skipUnless(shutil.which('clang'), 'clang required')
+class PipelineRead(unittest.TestCase):
+    def test_read(self):
+        ir = read_pipeline()
+        self.assertEqual(ir['returns'], ['tensor', 'tensor', 'tensor'])
+        statements = list(walk(ir['body']))
+        self.assertEqual([s['launch'] for s in statements if 'launch' in s],
+                         ['intersect_tile_kernel', 'add_counts_kernel', 'intersect_tile_kernel'])
+        self.assertEqual([(s['library'], s['types']) for s in statements if 'library' in s],
+                         [('cub::DeviceScan::InclusiveSum', ['i32', 'i64']), ('cub::DeviceMergeSort::SortPairs', ['i64', 'i32'])])
+        self.assertEqual([(s['memory'], s['element']) for s in statements if 'alloc' in s],
+                         [('host', 'int64_t'), ('device', 'int'), ('device', 'long long')])
+        self.assertEqual(sum('copy' in s for s in statements), 1)
+        self.assertEqual(sum('continue' in s for s in statements), 1)
+        self.assertNotIn(str(Path.home()), json.dumps(ir))
+
+
+@unittest.skipUnless(shutil.which('clang++'), 'clang++ required')
+class IntersectPipeline(unittest.TestCase):
+    """gsplat's intersect_tile_kernels_privateuseone (IntersectTile.cu, unmodified): tensors allocated between launches,
+    device memory from cudaMallocAsync in vectors, CUB's scan and merge sort as qpel's library packages, the total copied
+    back to the host and the second pass sized by it. Its outputs are the counting pass's counts and the emitting pass's
+    ids, bit for bit as the packages run by hand, sorted by key (stably) when asked."""
+
+    by_hand = IntersectLauncher.by_hand
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import torch
+            if not torch.backends.mps.is_available():
+                raise unittest.SkipTest('no Apple GPU (PyTorch MPS)')
+        except ImportError:
+            raise unittest.SkipTest('PyTorch required for the Apple GPU tests')
+        from differential import matrix
+        from frontends import corpus, host_ir, library
+        from frontends.c_import import import_source
+        from qpel import compile_program
+        from qpel_ir import Lowering, validate
+        cls.work = tempfile.TemporaryDirectory(prefix='qpel-host-ir-pipeline-')
+        work = Path(cls.work.name)
+        entry = next(e for e in corpus.entries() if e['source'] == INTERSECT)
+        include, defines = [corpus.CORPUS/i for i in entry['include']], corpus.build_defines(entry)
+
+        def build(name, source, plan, **more):
+            folder = work/name
+            folder.mkdir()
+            program, _ = import_source(source, plan=plan, **more)
+            validate(program)
+            (folder/'p.json').write_text(json.dumps(program))
+            compile_program(folder/'p.json', folder/'build')
+            return folder/'build/package', program
+
+        packages = {}
+        packages['intersect_tile_kernel'], program = build('intersect', corpus.CORPUS/INTERSECT, intersect_plan(),
+                                                           include=include, defines=defines, kernels=['intersect_tile_kernel'])
+        cls.plan = Lowering(program).plan()
+        cls.host = matrix.load_host(packages['intersect_tile_kernel']/'generated')
+        packages['add_counts_kernel'], _ = build('add_counts', corpus.CORPUS/INTERSECT, add_counts_plan(),
+                                                 include=include, defines=defines, kernels=['add_counts_kernel'])
+        for key, (text, plan) in (('cub::DeviceScan::InclusiveSum<i32, i64>', library.device_scan('i64', source='i32')),
+                                  ('cub::DeviceMergeSort::SortPairs<i64, i32, less>', library.device_merge_sort_pairs('i64', 'i32'))):
+            source = work/(plan['module'] + '.cu')
+            source.write_text(text)
+            packages[key], _ = build(plan['module'], source, plan)
+        cls.ir = read_pipeline()
+        cls.op = load(host_ir.generate(cls.ir, {k: {'package': v} for k, v in packages.items()}, work/'ops.py'),
+                      'gsplat_intersect_pipeline_ops')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def arguments(self, data, images, n, tw, th, sort):
+        import numpy as np
+        import torch
+
+        def mps(name, shape, dtype):
+            return torch.from_numpy(np.ascontiguousarray(data[name]).copy()).view(dtype).reshape(shape).to('mps')
+        return dict(means2d=mps('means2d', (images, n, 2), torch.float32), radii=mps('radii', (images, n, 2), torch.int32),
+                    depths=mps('depths', (images, n), torch.float32), conics=mps('conics', (images, n, 3), torch.float32),
+                    opacities=mps('opacities', (images, n), torch.float32), image_ids=None, gaussian_ids=None,
+                    I=images, tile_size=16, tile_width=tw, tile_height=th, sort=sort)
+
+    def test_the_pipeline(self):
+        import numpy as np
+        from test_gsplat_intersect import scene, scenes
+        for seed, (label, images, width, height, n, masked, away) in enumerate(scenes()):
+            if masked:
+                continue  # the launcher passes no tile mask
+            _, data, settings, _ = scene(seed, images, width, height, n, False, away)
+            tw, th = settings['tile_width'], settings['tile_height']
+            counts = self.by_hand(data, images, n, tw, th)['tiles_per_gauss'].view(np.int32)[:images * n]
+            cum = np.cumsum(counts.astype(np.int64))
+            total = int(cum[-1])
+            if total:
+                emitted = self.by_hand(data, images, n, tw, th, cum)
+                isect_ids = emitted['isect_ids'].view(np.int64)[:total]
+                flatten_ids = emitted['flatten_ids'].view(np.int32)[:total]
+            else:
+                isect_ids, flatten_ids = np.zeros(0, np.int64), np.zeros(0, np.int32)
+            for sort in (False, True):
+                with self.subTest(label, sort=sort):
+                    tiles, ids, flat = self.op.intersect_tile_kernels_privateuseone(**self.arguments(data, images, n, tw, th, sort))
+                    self.assertEqual(tuple(tiles.shape), (images, n))
+                    np.testing.assert_array_equal(tiles.cpu().numpy().reshape(-1), counts)
+                    order = np.argsort(isect_ids, kind='stable') if sort else np.arange(total)
+                    np.testing.assert_array_equal(ids.cpu().numpy(), isect_ids[order])
+                    np.testing.assert_array_equal(flat.cpu().numpy(), flatten_ids[order])
+
+    def test_nothing_to_intersect(self):
+        """No gaussians, and gaussians whose radii are zero: empty ids, from either early return."""
+        import torch
+        for n, radius in ((0, 0), (3, 0)):
+            with self.subTest(n=n):
+                z = torch.zeros((1, n, 2), dtype=torch.float32, device='mps')
+                radii = torch.full((1, n, 2), radius, dtype=torch.int32, device='mps')
+                tiles, ids, flat = self.op.intersect_tile_kernels_privateuseone(
+                    z, radii, torch.ones((1, n), dtype=torch.float32, device='mps'), None, None, None, None, 1, 16, 2, 2, True)
+                self.assertEqual((tuple(tiles.shape), tiles.dtype), ((1, n), torch.int32))
+                self.assertEqual((tuple(ids.shape), ids.dtype, tuple(flat.shape), flat.dtype), ((0,), torch.int64, (0,), torch.int32))
+                self.assertFalse(tiles.any().item())
 
 
 if __name__ == '__main__':

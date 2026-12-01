@@ -19,16 +19,22 @@ with statements
     {'if': e, 'then': [...], 'else': [...]}       a run-time choice; a dispatch becomes a chain of them
     {'shared_limit': kernel, 'bytes': e}          cudaFuncSetAttribute(kernel, MaxDynamicSharedMemorySize, e)
     {'launch': kernel, 'grid': e, 'block': e, 'shared': e, 'arguments': [e, ...]}
+    {'store': v, 'index': e, 'value': e}          v[i] = e of a vector or host memory
+    {'alloc': place, 'bytes': e, 'element': T, 'memory': 'device'|'host'}   cudaMalloc(Async), cudaMallocHost
+    {'copy': place, 'source': e, 'bytes': e, 'element': T}   cudaMemcpy(Async) to the host
+    {'library': f, 'types': [...], 'arguments': {name: e}, 'compare'?}   CUB's device-wide f, a qpel library package
+    {'continue': None}, {'break': None}
 
-and expressions as lists: ['int', v, t], ['bool', v], ['name', n], ['cast', t, e], ['unary', op, e, t],
+(a place ['name', n] or ['index', v, e]; a let's type may also be 'tensor' or 'vector'), and expressions as lists: ['int', v, t], ['bool', v], ['name', n], ['cast', t, e], ['unary', op, e, t],
 ['binary', op, a, b, t], ['cond', c, a, b], ['size', tensor, e], ['dim', tensor], ['numel', tensor],
 ['has_value', tensor], ['data', tensor, T] (a tensor's storage as data_ptr<T>), ['nonnull', e], ['null'],
 ['dim3', x, y, z], ['call', key, [args]] (a host function in the IR's 'functions'), ['builtin', name, args...]
-(std::min, std::max, std::bit_width), ['tuple', e...] (std::make_tuple).
+(std::min, std::max, std::bit_width), ['tuple', e...] (std::make_tuple), ['index', v, e], ['offset', p, e, T] (p + e in
+T's elements), ['vector', n, fill], ['new', 'empty'|'zeros', shape or None, like, dtype or None] (at::empty, at::zeros_like).
 
 `generate` writes the PyTorch op: the lets and checks in Python with C++'s wrap-around and truncating
-division, the launch through a built qpel package's Metal host. A launch of an instantiation no package
-was built for raises."""
+division, the launch through a built qpel package's Metal host, a library stage through qpel's package of the call.
+A launch of an instantiation, or a library call, no package was built for raises."""
 from pathlib import Path
 import json
 import builtins
@@ -65,6 +71,22 @@ STREAM_JOINS = {'merge_streams'}  # gsplat's join of its per-device streams: the
 BUILTINS = {'min': 2, 'max': 2, 'bit_width': 1}  # std::min, std::max, std::bit_width
 STREAM_TYPES = ('CUDAStream', 'cudaStream_t', 'CUstream_st')
 OPERATORS = {'+', '-', '*', '/', '%', '<<', '>>', '&', '|', '^', '<', '>', '<=', '>=', '==', '!=', '&&', '||'}
+# at::ScalarType's constants, as PyTorch dtypes
+SCALAR_TYPES = {'kBool': 'bool', 'kByte': 'uint8', 'kUInt8': 'uint8', 'kChar': 'int8', 'kInt8': 'int8', 'kShort': 'int16',
+                'kInt16': 'int16', 'kInt': 'int32', 'kInt32': 'int32', 'kLong': 'int64', 'kInt64': 'int64',
+                'kHalf': 'float16', 'kFloat16': 'float16', 'kBFloat16': 'bfloat16', 'kFloat': 'float32',
+                'kFloat32': 'float32', 'kDouble': 'float64', 'kFloat64': 'float64'}
+FACTORIES = {'empty': 'empty', 'zeros': 'zeros', 'empty_like': 'empty', 'zeros_like': 'zeros'}  # at:: tensor factories
+# freeing memory and waiting for a stream: PyTorch's allocator frees a buffer once unused, and the op runs on one
+# queue in order, where reading a value back waits for the work before it
+FREES = {'cudaFree', 'cudaFreeAsync', 'cudaFreeHost', 'cudaStreamSynchronize', 'cudaDeviceSynchronize'}
+ALLOCATIONS = {'cudaMalloc': 'device', 'cudaMallocAsync': 'device', 'cudaMallocHost': 'host'}
+# CUB's device-wide calls the host IR runs as qpel library packages (frontends/library.py): their arguments after the
+# temporary storage, named as the packages' resources
+LIBRARY = {'cub::DeviceScan::InclusiveSum': ('in', 'out', 'n'), 'cub::DeviceScan::ExclusiveSum': ('in', 'out', 'n'),
+           'cub::DeviceMergeSort::SortPairs': ('keys', 'values', 'n', 'compare'),
+           'cub::DeviceMergeSort::StableSortPairs': ('keys', 'values', 'n', 'compare')}
+ELEMENTS = {'float': 'f32'}  # pointee types besides the integers, as qpel's element names
 
 
 class HostError(ValueError):
@@ -115,16 +137,32 @@ def _callee(node):
     return None
 
 
+def _pointee(text):
+    """The element type of a pointer type ('int *' -> 'int'), or None."""
+    found = re.fullmatch(r'(.*?)\s*\*\s*(__restrict__|__restrict|restrict)?', ' '.join(re.sub(r'\b(const|volatile)\b', '', text).split()))
+    return found.group(1).strip() if found else None
+
+
+def _element(text):
+    """A C++ element type as qpel names it ('int' -> 'i32', 'float' -> 'f32'), or None."""
+    return integer_type(text) if integer_type(text) not in (None, 'bool') else ELEMENTS.get(text.strip())
+
+
 def _templates(unit):
     """{clang id of a kernel instantiation: its qpel name}, {clang id of a lambda's operator() instance: it}, and
     {clang id of dispatch::IntParam<v...>::contains: [v...]}."""
     kernels, methods, contains = {}, {}, {}
     bodies = {}  # clang id of a host function with a body: it
     typedefs = {}  # an integer typedef's name: its type
+    owners = {}  # clang id of a static member function: 'namespace::Class' it belongs to (cub::DeviceScan)
 
-    def visit(node):
+    def visit(node, scope=()):
         if not isinstance(node, dict):
             return
+        if node.get('kind') in ('NamespaceDecl', 'CXXRecordDecl', 'ClassTemplateSpecializationDecl') and node.get('name'):
+            scope = scope + (node['name'],)
+        if node.get('kind') == 'CXXMethodDecl' and scope:
+            owners[node['id']] = '::'.join(scope)
         if node.get('kind') == 'ClassTemplateSpecializationDecl' and node.get('name') == 'IntParam':
             values = [int(v['value']) for a in node.get('inner', ()) if a.get('kind') == 'TemplateArgument'
                       for v in (a.get('inner', ()) if a.get('isPack') else [a]) if 'value' in v]
@@ -148,9 +186,9 @@ def _templates(unit):
         if node.get('kind') in ('TypedefDecl', 'TypeAliasDecl') and integer_type(_type(node)):
             typedefs[node['name']] = _type(node) if typedefs.get(node['name'], _type(node)) == _type(node) else ''  # ambiguous
         for c in node.get('inner', ()) or ():
-            visit(c)
+            visit(c, scope)
     visit(unit)
-    return kernels, methods, contains, bodies, typedefs
+    return kernels, methods, contains, bodies, typedefs, owners
 
 
 def _constants(method):
@@ -181,9 +219,9 @@ def _template_values(method):
 class Reader:
     def __init__(self, unit, function, shared=None):
         if shared is None:
-            kernels, methods, contains, bodies, typedefs = _templates(unit)
+            kernels, methods, contains, bodies, typedefs, owners = _templates(unit)
             shared = {'kernels': kernels, 'methods': methods, 'contains': contains, 'bodies': bodies,
-                      'typedefs': typedefs, 'functions': {}, 'keys': {}}
+                      'typedefs': typedefs, 'owners': owners, 'functions': {}, 'keys': {}}
         self.shared = shared
         self.kernels, self.methods, self.contains = shared['kernels'], shared['methods'], shared['contains']
         self.function = function
@@ -205,6 +243,8 @@ class Reader:
         self.names = {p['name'] for p in self.parameters}
         self.constants = []  # (T, v) of the std::integral_constant arguments of the enclosing lambda instances
         self.lambda_depth = 0  # inlined lambdas being read: a return in them is not the function's
+        self.loops = 0  # loops being read: a continue or break must be in one
+        self.options = {}  # a TensorOptions local: (the tensor it was taken from, its dtype or None)
 
     # expressions
     def tensor(self, node):
@@ -262,6 +302,22 @@ class Reader:
             raise HostError(f'{name} is not a parameter or local of the host function{_where(node)}')
         if kind == 'UnaryOperator' and node.get('opcode') in ('-', '!', '~', '+'):
             return ['unary', node['opcode'], self.expr(node['inner'][0]), self.result(node, node['opcode'] == '!')]
+        if kind == 'BinaryOperator' and node.get('opcode') in ('+', '-') and _pointee(_type(node)):
+            return self.offset(node)
+        if kind == 'BinaryOperator' and node.get('opcode') in ('==', '!=') and any(_pointee(_type(c)) for c in node['inner']):
+            a, b = (self.expr(c) for c in node['inner'])
+            if ['null'] in (a, b):  # p == nullptr, p != nullptr: a null test
+                test = ['nonnull', b if a == ['null'] else a]
+                return test if node['opcode'] == '!=' else ['unary', '!', test, 'bool']
+        if kind == 'BinaryOperator' and any(_pointee(_type(c)) for c in node['inner']):
+            raise HostError(f'{node.get("opcode")} of pointers{_where(node)}')
+        if kind == 'ArraySubscriptExpr':
+            return self.index(node['inner'][0], node['inner'][1])
+        if kind == 'CXXOperatorCallExpr' and _strip(node['inner'][0]).get('referencedDecl', {}).get('name') == 'operator[]':
+            return self.index(node['inner'][1], node['inner'][2])
+        if kind == 'CallExpr' and (_callee(node) or {}).get('name') in FACTORIES and \
+                (_callee(node) or {}).get('id') not in self.shared['bodies']:
+            return self.factory(node)
         if kind == 'BinaryOperator' and node.get('opcode') in OPERATORS:
             a, b = (self.expr(c) for c in node['inner'])
             return ['binary', node['opcode'], a, b, self.result(node, node['opcode'] in LOGICAL)]
@@ -303,6 +359,88 @@ class Reader:
             return ['dim3'] + parts + [['int', 1, 'u32']] * (3 - len(parts))
         raise HostError(f'{kind} is not in the host IR yet{_where(node)}')
 
+    def offset(self, node):
+        """p + k, k + p or p - k: a pointer k elements on, in units of its element type."""
+        a, b = node['inner']
+        if _pointee(_type(a)):
+            pointer, k = a, self.expr(b)
+        elif node['opcode'] == '+':
+            pointer, k = b, self.expr(a)
+        else:
+            raise HostError(f'an integer minus a pointer{_where(node)}')
+        k = ['cast', 'i64', k]
+        if node['opcode'] == '-':
+            k = ['unary', '-', k, 'i64']
+        element = _pointee(_type(node))
+        if element not in DTYPES:
+            raise HostError(f'arithmetic on a pointer to {element}{_where(node)}')
+        return ['offset', self.expr(pointer), k, element]
+
+    def index(self, base, i):
+        """v[i] of a std::vector local or a host pointer: v's i-th element."""
+        b = _strip(base)
+        name = b.get('referencedDecl', {}).get('name')
+        if b.get('kind') != 'DeclRefExpr' or name not in self.names or name in self.tensors:
+            raise HostError(f'a subscript of {b.get("kind")} {name or ""}{_where(base)}')
+        return ['index', name, ['cast', 'i64', self.expr(i)]]
+
+    def lvalue(self, node):
+        """An assignment's target: ['name', n] of a local, or ['index', v, i] of a vector's or host pointer's element."""
+        n = _strip(node)
+        if n.get('kind') == 'ArraySubscriptExpr' or (n.get('kind') == 'CXXOperatorCallExpr' and
+                                                     _strip(n['inner'][0]).get('referencedDecl', {}).get('name') == 'operator[]'):
+            return self.expr(n)
+        return ['name', self.local(n)]
+
+    def scalar_type(self, node):
+        name = _strip(node).get('referencedDecl', {}).get('name')
+        if name not in SCALAR_TYPES:
+            raise HostError(f'the dtype {name}{_where(node)}')
+        return SCALAR_TYPES[name]
+
+    def options_of(self, node):
+        """TensorOptions: t.options(), a local of them, or them .dtype(at::kX): (t, the dtype or None)."""
+        n = _strip(node)
+        if n.get('kind') == 'CXXConstructExpr' and len(n.get('inner', ())) == 1:  # a copy
+            n = _strip(n['inner'][0])
+        if n.get('kind') == 'DeclRefExpr' and n.get('referencedDecl', {}).get('name') in self.options:
+            return self.options[n['referencedDecl']['name']]
+        if n.get('kind') == 'CXXMemberCallExpr':
+            member = _strip(n['inner'][0])
+            if member.get('name') == 'options' and len(n['inner']) == 1:
+                return self.tensor(member['inner'][0]), None
+            if member.get('name') == 'dtype' and len(n['inner']) == 2:
+                return self.options_of(member['inner'][0])[0], self.scalar_type(n['inner'][1])
+        raise HostError(f'tensor options from {n.get("kind")}{_where(node)}')
+
+    def dims(self, node):
+        """An IntArrayRef written as a braced list, {a, b}: its values."""
+        n = _strip(node)
+        while n.get('kind') in ('CXXConstructExpr', 'CXXStdInitializerListExpr', 'ImplicitCastExpr') and \
+                len(n.get('inner', ())) == 1:
+            n = _strip(n['inner'][0])
+        if n.get('kind') != 'InitListExpr':
+            raise HostError(f'a tensor shape of {n.get("kind")}{_where(node)}')
+        return [['cast', 'i64', self.expr(c)] for c in n.get('inner', ())]
+
+    def factory(self, node):
+        """at::empty(shape, options), at::zeros(shape, options), at::empty_like(t[, options]), at::zeros_like(t[, options]):
+        ['new', 'empty'|'zeros', shape or None (t's), the tensor whose device (and dtype, without one) it takes, dtype]."""
+        name = _callee(node)['name']
+        args = [a for a in node['inner'][1:] if a.get('kind') != 'CXXDefaultArgExpr']
+        if name.endswith('_like'):
+            if not 1 <= len(args) <= 2:
+                raise HostError(f'at::{name} of {len(args)} arguments{_where(node)}')
+            like = self.tensor(args[0])
+            if len(args) == 1:
+                return ['new', FACTORIES[name], None, like, None]
+            source, dtype = self.options_of(args[1])  # other options carry their own tensor's dtype
+            return ['new', FACTORIES[name], None, like, dtype if dtype or source == like else ['of', source]]
+        if len(args) != 2:
+            raise HostError(f'at::{name} without a tensor\'s options: a CPU tensor{_where(node)}')
+        like, dtype = self.options_of(args[1])
+        return ['new', FACTORIES[name], self.dims(args[0]), like, dtype]
+
     @staticmethod
     def result(node, logical):
         t = integer_type(_type(node))
@@ -317,23 +455,30 @@ class Reader:
             decl = self.shared['bodies'][decl_id]
             keys[decl_id] = key = f'{decl["name"]}_{len(keys)}'
             sub = Reader(None, decl, self.shared)
-            ret = _type(decl).split('(')[0].strip()
-            found = re.fullmatch(r'(?:std::)?tuple<(.*)>', ret)
-            typedefs = self.shared['typedefs']
-
-            def scalar(t):
-                t = t.strip()
-                return integer_type(t) or integer_type(typedefs.get(t.split('::')[-1], ''))
-            if found:
-                returns = [scalar(t) for t in found.group(1).split(',')]
-            else:
-                returns = 'void' if ret == 'void' else scalar(ret)
-            if returns is None or (isinstance(returns, list) and None in returns):
-                raise HostError(f'{decl["name"]} returns {ret}{_where(decl)}')
+            returns = self.returns(decl)
             body = next(c for c in decl['inner'] if c.get('kind') == 'CompoundStmt')
             functions[key] = {'name': decl['name'], 'parameters': sub.parameters, 'returns': returns,
                               'body': sub.block(body.get('inner', ()))}
         return keys[decl_id]
+
+    def returns(self, decl):
+        """What a function returns: 'void', an integer type, 'tensor', or a list of them (a std::tuple)."""
+        ret = _type(decl).split('(')[0].strip()
+        found = re.fullmatch(r'(?:std::)?tuple<(.*)>', ret)
+        typedefs = self.shared['typedefs']
+
+        def value(t):
+            t = t.strip()
+            if re.fullmatch(r'(at::)?Tensor', t):
+                return 'tensor'
+            return integer_type(t) or integer_type(typedefs.get(t.split('::')[-1], ''))
+        if found:
+            returns = [value(t) for t in found.group(1).split(',')]
+        else:
+            returns = 'void' if ret == 'void' else value(ret)
+        if returns is None or (isinstance(returns, list) and None in returns):
+            raise HostError(f'{decl["name"]} returns {ret}{_where(decl)}')
+        return returns
 
     def message(self, nodes):
         out = []
@@ -383,6 +528,12 @@ class Reader:
             return self.block(node.get('inner', ()))
         if kind in ('NullStmt',):
             return []
+        if kind in ('ContinueStmt', 'BreakStmt'):
+            if not self.loops:
+                raise HostError(f'{kind} outside a loop{_where(node)}')
+            return [{'continue' if kind == 'ContinueStmt' else 'break': None}]
+        if kind == 'DoStmt':
+            return [self.library(node)]
         if kind == 'ReturnStmt':
             if self.lambda_depth:
                 raise HostError(f'a return inside an inlined lambda, before its end{_where(node)}')
@@ -421,12 +572,17 @@ class Reader:
                 node['opcode'] not in LOGICAL:
             return [self.assignment(node)]
         if kind == 'CXXOperatorCallExpr' and _strip(node['inner'][0]).get('referencedDecl', {}).get('name') == 'operator=':
+            target = _strip(node['inner'][1])
+            if target.get('kind') == 'DeclRefExpr' and target.get('referencedDecl', {}).get('name') in self.tensors:
+                return [{'set': target['referencedDecl']['name'], 'value': self.expr(node['inner'][2])}]  # t = at::empty(...)
             return [self.unpack(node)]
         if kind == 'CStyleCastExpr' and node.get('castKind') == 'ToVoid':
             x = _strip(node['inner'][0])
             if x.get('kind') in ('DeclRefExpr', 'IntegerLiteral', 'CXXBoolLiteralExpr') or \
                     (x.get('kind') == 'CallExpr' and (_callee(x) or {}).get('name') in DEVICE_GUARDS):
                 return []  # (void)x; C10_CUDA_CHECK(cudaSetDevice(d)): the op runs on PyTorch's MPS device
+            if x.get('kind') == 'CallExpr' and self.runtime(x) is not None:
+                return self.runtime(x)  # C10_CUDA_CHECK(cudaMallocAsync(...))
             raise HostError(f'(void) of {x.get("kind")} {(_callee(x) or {}).get("name", "")}{_where(node)}')
         if kind == 'CallExpr':
             callee = (_callee(node) or {}).get('name')
@@ -437,6 +593,8 @@ class Reader:
                 return [{'error': self.message(args)}]
             if callee in STREAM_JOINS:
                 return []
+            if self.runtime(node) is not None:
+                return self.runtime(node)
             if (_callee(node) or {}).get('id') in self.shared['bodies']:
                 return [{'do': self.expr(node)}]
         if kind == 'CXXMemberCallExpr' or kind == 'CXXOperatorCallExpr':
@@ -495,20 +653,28 @@ class Reader:
 
     def assignment(self, node):
         target, value = node['inner']
-        name, t = self.local(target), integer_type(_type(target))
-        if t is None:
+        place, t = self.lvalue(target), integer_type(_type(target))
+        if t is None and not (place[0] == 'index' and _pointee(_type(target)) and node['opcode'] == '='):
             raise HostError(f'an assignment of {_type(target)}{_where(node)}')
+
+        def assign(v):
+            if place[0] == 'index':
+                return {'store': place[1], 'index': place[2], 'value': v if t is None else ['cast', t, v]}
+            return {'set': place[1], 'value': v}
         if node['opcode'] == '=':
-            return {'set': name, 'value': self.expr(value)}
+            return assign(self.expr(value))
         op = node['opcode'][:-1]
         if op not in OPERATORS - LOGICAL:
             raise HostError(f'{node["opcode"]}{_where(node)}')
-        work = integer_type(node.get('computationResultType', {}).get('desugaredQualType') or
-                            node.get('computationResultType', {}).get('qualType', ''))
-        if work is None:
-            raise HostError(f'{node["opcode"]} computed in {node.get("computationResultType")}{_where(node)}')
-        left = ['cast', work, ['name', name]]
-        return {'set': name, 'value': ['cast', t, ['binary', op, left, ['cast', work, self.expr(value)], work]]}
+        def computed(key):  # clang's types of a compound assignment: the left side converted, the operation's result
+            return integer_type(node.get(key, {}).get('desugaredQualType') or node.get(key, {}).get('qualType', ''))
+        work, lhs = computed('computeResultType'), computed('computeLHSType')
+        if work is None or lhs is None:
+            raise HostError(f'{node["opcode"]} computed in {node.get("computeResultType")}{_where(node)}')
+        if place[0] == 'index' and 'call' in json.dumps(place[2]):
+            raise HostError(f'{node["opcode"]} on an element whose index calls a function: it would be called twice{_where(node)}')
+        left = ['cast', work, ['cast', lhs, place]]
+        return assign(['cast', t, ['binary', op, left, ['cast', work, self.expr(value)], work]])
 
     def unpack(self, node):
         """std::tie(a, b) = e: the tuple e's values into the locals a and b, converted to their types."""
@@ -536,13 +702,43 @@ class Reader:
         if t is None:
             raise HostError(f'a loop variable of type {_type(var)}{_where(node)}')
         self.names.add(var['name'])
-        return {'for': var['name'], 'type': t, 'begin': begin, 'end': end, 'body': self.statement(inner[-1])}
+        self.loops += 1
+        try:
+            body = self.statement(inner[-1])
+        finally:
+            self.loops -= 1
+        return {'for': var['name'], 'type': t, 'begin': begin, 'end': end, 'body': body}
 
     def declaration(self, d):
         name = d['name']
         init = d.get('inner', [None])[-1] if d.get('inner') else None
         if any(k in _type(d) for k in STREAM_TYPES):
             return []  # the stream: the op host's, PyTorch's MPS queue
+        t = _type(d)
+        if re.fullmatch(r'(const\s+)?(at::|c10::)?TensorOptions', t.strip()):
+            self.options[name] = self.options_of(init)
+            return []
+        if re.fullmatch(r'(const\s+)?(at::)?Tensor', t.strip()):
+            self.tensors.add(name)
+            self.names.add(name)
+            bare = _strip(init) if init else None
+            empty = bare is None or (bare.get('kind') == 'CXXConstructExpr' and not bare.get('inner'))
+            return [{'let': name, 'type': 'tensor', 'value': None if empty else self.expr(init)}]
+        found = re.fullmatch(r'(const\s+)?std::(__1::)?vector<(.+)>', t.strip())
+        if found:
+            element = found.group(3).strip()
+            if not (integer_type(element) or _pointee(element)):
+                raise HostError(f'a vector of {element}{_where(d)}')
+            construct = _strip(init) if init else {}
+            args = [a for a in construct.get('inner', ()) if a.get('kind') != 'CXXDefaultArgExpr']
+            if construct.get('kind') != 'CXXConstructExpr' or not 1 <= len(args) <= 2 or integer_type(_type(args[0])) in (None, 'bool'):
+                raise HostError(f'a vector built from {construct.get("kind")} of {[_type(a) for a in args]}{_where(d)}')
+            if len(args) == 2 and not (integer_type(_type(args[1])) if integer_type(element) else
+                                       _pointee(_type(args[1])) or _strip(args[1]).get('kind') == 'CXXNullPtrLiteralExpr'):
+                raise HostError(f'a vector of {element} filled with {_type(args[1])}{_where(d)}')
+            fill = self.expr(args[1]) if len(args) == 2 else (['null'] if _pointee(element) else ['int', 0, integer_type(element)])
+            self.names.add(name)
+            return [{'let': name, 'type': 'vector', 'value': ['vector', ['cast', 'i64', self.expr(args[0])], fill]}]
         if init is None:
             if integer_type(_type(d)) is None:
                 raise HostError(f'{name} has no value{_where(d)}')
@@ -553,7 +749,6 @@ class Reader:
         dispatch = self.dispatch(name, init)
         if dispatch is not None:
             return dispatch
-        t = _type(d)
         self.names.add(name)
         if 'dim3' in t:
             return [{'let': name, 'type': 'dim3', 'value': self.expr(init)}]
@@ -597,6 +792,116 @@ class Reader:
                     'then': self.lambda_body(instances[v]) + [{'set': name, 'value': ['bool', True]}], 'else': []}
             chain.append(case)
             chain = case['else']
+        return out
+
+    def runtime(self, call):
+        """A CUDA runtime call the host IR carries, as statements, or None: an allocation, a copy back to the host, or a
+        free or a wait (none: see FREES)."""
+        name = (_callee(call) or {}).get('name')
+        args = [a for a in call['inner'][1:] if a.get('kind') != 'CXXDefaultArgExpr']
+        if name in FREES:
+            return []
+        if name in ALLOCATIONS:
+            address = _strip(args[0])
+            if address.get('kind') != 'UnaryOperator' or address.get('opcode') != '&':
+                raise HostError(f'{name} into {address.get("kind")}{_where(call)}')
+            element = _pointee(_type(address['inner'][0]))
+            if element not in DTYPES:
+                raise HostError(f'{name} of {element} elements{_where(call)}')
+            return [{'alloc': self.lvalue(address['inner'][0]), 'bytes': ['cast', 'u64', self.expr(args[1])],
+                     'element': element, 'memory': ALLOCATIONS[name]}]
+        if name in ('cudaMemcpy', 'cudaMemcpyAsync'):
+            direction = args[3]
+            while direction.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and direction.get('inner'):
+                direction = direction['inner'][0]
+            direction = direction.get('referencedDecl', {}).get('name')
+            if direction != 'cudaMemcpyDeviceToHost':
+                raise HostError(f'{name} {direction}: only copies to the host are in the host IR yet{_where(call)}')
+            target = _strip(args[0])
+            if target.get('kind') == 'UnaryOperator' and target.get('opcode') == '&':
+                place, element = self.lvalue(target['inner'][0]), _type(target['inner'][0])
+                if place[0] == 'name' and integer_type(element) is None:
+                    raise HostError(f'a copy into {element}{_where(call)}')
+            elif target.get('kind') == 'DeclRefExpr' and _pointee(_type(target)):  # a host buffer
+                place, element = ['index', self.local(target), ['int', 0, 'i64']], _pointee(_type(target))
+            else:
+                raise HostError(f'a copy into {target.get("kind")}{_where(call)}')
+            element = ' '.join(re.sub(r'\b(const|volatile)\b', '', element).split())
+            if element not in DTYPES:
+                raise HostError(f'a copy of {element} elements{_where(call)}')
+            return [{'copy': place, 'source': self.expr(args[1]), 'bytes': ['cast', 'u64', self.expr(args[2])],
+                     'element': element}]
+        return None
+
+    def library(self, node):
+        """gsplat's CUB_WRAPPER_ASYNC and its kin, `do { size_t bytes = 0; void *temp = nullptr; f(temp, bytes, args...);
+        cudaMallocAsync(&temp, bytes, s); f(temp, bytes, args...); cudaFreeAsync(temp, s); } while (false)`: CUB's
+        device-wide f, sized and then run, as one library stage."""
+        body, condition = node['inner']
+        c = _strip(condition)
+        if c.get('kind') not in ('CXXBoolLiteralExpr', 'IntegerLiteral') or c.get('value') not in (False, '0'):
+            raise HostError(f'a do loop{_where(node)}')
+        if body.get('kind') != 'CompoundStmt':
+            raise HostError(f'a do loop of one statement{_where(node)}')
+        temps, calls = set(), []
+
+        def temp(n):
+            n = _strip(n)
+            if n.get('kind') == 'UnaryOperator' and n.get('opcode') == '&':
+                n = _strip(n['inner'][0])
+            return n.get('kind') == 'DeclRefExpr' and n.get('referencedDecl', {}).get('name') in temps
+        for n in body.get('inner', ()):
+            if n.get('kind') == 'DeclStmt':
+                for d in n.get('inner', ()):
+                    init = d.get('inner', [None])[-1] if d.get('inner') else None
+                    if d.get('kind') != 'VarDecl' or init is None or self.expr(init) not in (['null'], ['cast', 'u64', ['int', 0, 'i32']]):
+                        raise HostError(f'{d.get("name")} in a do block: only CUB\'s wrapper of a library call\'s block is read{_where(d)}')
+                    temps.add(d['name'])
+                continue
+            x = _strip(n)
+            if x.get('kind') == 'CStyleCastExpr' and x.get('castKind') == 'ToVoid':
+                x = _strip(x['inner'][0])
+            callee = _callee(x) if x.get('kind') == 'CallExpr' else None
+            if callee is None:
+                raise HostError(f'{x.get("kind")} in a do block: only CUB\'s wrapper of a library call\'s block is read{_where(n)}')
+            if callee.get('name') in ('cudaMalloc', 'cudaMallocAsync', 'cudaFree', 'cudaFreeAsync') and temp(x['inner'][1]):
+                continue  # the temporary storage: the library package's own scratch
+            full = f'{self.shared["owners"].get(callee.get("id"), "")}::{callee.get("name")}'
+            if full not in LIBRARY or not (temp(x['inner'][1]) and temp(x['inner'][2])):
+                raise HostError(f'{full.lstrip(":")} in a do block: only CUB\'s wrapper of a library call\'s block, as '
+                                f'CUB_WRAPPER_ASYNC writes it, is read{_where(n)}')
+            calls.append((full, x))
+        if len(calls) != 2 or calls[0][0] != calls[1][0]:
+            raise HostError(f'a library call\'s block of {len(calls)} calls{_where(node)}')
+        first, second = (self.library_call(*c) for c in calls)
+        if first != second:
+            raise HostError(f'{calls[0][0]} sized with other arguments than it runs with{_where(node)}')
+        return second
+
+    def library_call(self, full, call):
+        """f(temp, bytes, args..., stream) of a CUB device-wide f: {'library': f, 'types': [pointer elements],
+        'arguments': {name: expression}}, the arguments named as the library package's resources."""
+        args = [a for a in call['inner'][3:] if a.get('kind') != 'CXXDefaultArgExpr']
+        if args and any(k in _type(args[-1]) or k in _type(_strip(args[-1])) for k in STREAM_TYPES):
+            args = args[:-1]
+        names = LIBRARY[full]
+        if len(args) != len(names):
+            raise HostError(f'{full} of {len(args)} arguments{_where(call)}')
+        out = {'library': full, 'types': [], 'arguments': {}}
+        for name, a in zip(names, args):
+            if name == 'compare':
+                found = re.fullmatch(r'(::)?(cuda::)?std::less<(.+)>', _type(_strip(a)).strip())
+                if not found or integer_type(found.group(3)) != out['types'][0]:
+                    raise HostError(f'{full} by {_type(_strip(a))}: only by less of its keys{_where(call)}')
+                out['compare'] = 'less'
+            elif name == 'n':
+                out['arguments'][name] = ['cast', 'i64', self.expr(a)]
+            else:
+                element = _element(_pointee(_type(a)) or '')
+                if element is None:
+                    raise HostError(f'{full}: {name} of type {_type(a)}{_where(call)}')
+                out['types'].append(element)
+                out['arguments'][name] = self.expr(a)
         return out
 
     def shared_limit(self, condition):
@@ -680,8 +985,8 @@ def read(path, function, include=(), defines=()):
     reader = Reader(unit, decl)
     body = next(c for c in decl['inner'] if c.get('kind') == 'CompoundStmt')
     body = reader.block(body.get('inner', ()))
-    return {'function': function, 'source': Path(path).name, 'parameters': reader.parameters, 'body': body,
-            'functions': reader.shared['functions']}
+    return {'function': function, 'source': Path(path).name, 'parameters': reader.parameters, 'returns': reader.returns(decl),
+            'body': body, 'functions': reader.shared['functions']}
 
 
 # Python
@@ -755,6 +1060,15 @@ def _flat(t, name, dtype):
     return t.view(dtype)
 
 
+def _seed(t, name, dtype, count):
+    """An output's starting values: the memory the launch passes, as count elements of dtype (zeros past its end,
+    which are never stored back), so what the kernel leaves unwritten keeps its values, as in CUDA."""
+    flat = _flat(t, name, dtype)
+    if flat.numel() >= count:
+        return flat[:count].clone()
+    return torch.cat([flat, torch.zeros(count - flat.numel(), dtype=dtype, device=flat.device)])
+
+
 def _store(t, name, result):
     _tensor(t, name)
     if not t.is_contiguous():
@@ -774,6 +1088,96 @@ def _bit_width(v):
 def _scalar(v, t):
     """A launch argument as the package's value of type t."""
     return float(v) if t.startswith("f") else _w(int(v), t)
+
+
+def _at(v, i):
+    """v[i] of a std::vector or of host memory, a list; C++ would read out of bounds where this raises."""
+    if not isinstance(v, list):
+        raise ValueError("the host function indexes " + ("a null pointer" if v is None else "device memory") + " on the host")
+    if not 0 <= i < len(v):
+        raise IndexError("element " + str(i) + " of " + str(len(v)))
+    return v[i]
+
+
+def _put(v, i, x):
+    _at(v, i)
+    v[i] = x
+
+
+def _vector(n, fill):
+    if n < 0:
+        raise ValueError("a vector of " + str(n) + " elements")
+    return [fill] * n
+
+
+def _alloc(nbytes, dtype, memory):
+    """cudaMalloc and its kin: device memory as a tensor (its values undefined, as CUDA leaves them), host memory as a list."""
+    if nbytes % dtype.itemsize:
+        raise ValueError(str(nbytes) + " bytes are not a whole number of " + str(dtype) + " elements")
+    if memory == "host":
+        return [0] * (nbytes // dtype.itemsize)
+    return torch.empty(nbytes // dtype.itemsize, dtype=dtype, device="mps")
+
+
+def _offset(p, k, dtype):
+    """p + k, k elements of dtype on: the rest of p's allocation from there, a view of it."""
+    if not isinstance(p, torch.Tensor):
+        raise ValueError("pointer arithmetic on " + ("a null pointer" if p is None else "host memory"))
+    if p.dtype != dtype or not p.is_contiguous():
+        raise ValueError("pointer arithmetic in " + str(dtype) + " elements on a " + ("non-contiguous " if not p.is_contiguous() else "") + str(p.dtype) + " tensor")
+    start = p.storage_offset() + k
+    total = p.untyped_storage().nbytes() // p.element_size()
+    if not 0 <= start <= total:
+        raise IndexError("a pointer " + str(k) + " elements on is outside its allocation")
+    return p.as_strided((total - start,), (1,), start)
+
+
+def _span(p, n, dtype, name):
+    """The first n elements of dtype at p, a view, for a library call over them."""
+    if not isinstance(p, torch.Tensor):
+        raise ValueError(name + " is " + ("a null pointer" if p is None else "host memory"))
+    if p.dtype != dtype or not p.is_contiguous():
+        raise ValueError(name + " holds " + str(p.dtype) + ", the library call reads " + str(dtype))
+    p = p.view(-1)
+    if p.numel() < n:
+        raise IndexError(name + " has " + str(p.numel()) + " elements, the library call takes " + str(n))
+    return p[:n]
+
+
+def _to_host(src, nbytes, dtype):
+    """cudaMemcpy(..., cudaMemcpyDeviceToHost): nbytes at src as a list of dtype values."""
+    if not isinstance(src, torch.Tensor):
+        raise ValueError("a copy to the host from " + ("a null pointer" if src is None else "host memory"))
+    if nbytes % dtype.itemsize:
+        raise ValueError(str(nbytes) + " bytes are not a whole number of " + str(dtype) + " elements")
+    if not src.is_contiguous():
+        raise ValueError("a copy to the host from a non-contiguous tensor's storage")
+    raw = src.view(-1).view(torch.uint8)
+    if raw.numel() < nbytes:
+        raise IndexError("the copy reads " + str(nbytes) + " bytes of " + str(raw.numel()))
+    return raw[:nbytes].cpu().view(dtype).tolist()
+
+
+def _put_all(v, i, values):
+    if not isinstance(v, list) or not 0 <= i or i + len(values) > len(v):
+        raise IndexError("a copy of " + str(len(values)) + " elements to element " + str(i) + " of host memory")
+    v[i:i + len(values)] = values
+
+
+def _one(values):
+    if len(values) != 1:
+        raise ValueError("a copy of " + str(len(values)) + " elements into one local")
+    return values[0]
+
+
+def _new(fill, shape, like, dtype):
+    """at::empty, at::zeros (shape, like's device) and at::empty_like, at::zeros_like (shape None)."""
+    dtype = like.dtype if dtype is None else dtype
+    if shape is None:
+        return (torch.zeros_like if fill == "zeros" else torch.empty_like)(like, dtype=dtype)
+    if any(d < 0 for d in shape):
+        raise ValueError("a tensor of shape " + str(shape))
+    return (torch.zeros if fill == "zeros" else torch.empty)(shape, dtype=dtype, device=like.device)
 '''
 
 
@@ -845,7 +1249,23 @@ class Emitter:
         if op == 'builtin':
             name = {'min': 'min', 'max': 'max', 'bit_width': '_bit_width'}[x[1]]
             return f'{name}(' + ', '.join(self.e(a) for a in x[2:]) + ')'
+        if op == 'index':
+            return f'_at({_identifier(x[1])}, {self.e(x[2])})'
+        if op == 'offset':
+            return f'_offset({self.e(x[1])}, {self.e(x[2])}, {self.dtype(x[3])})'
+        if op == 'vector':
+            return f'_vector({self.e(x[1])}, {self.e(x[2])})'
+        if op == 'new':
+            shape = 'None' if x[2] is None else '[' + ', '.join(self.e(d) for d in x[2]) + ']'
+            dtype = 'None' if x[4] is None else f'{_identifier(x[4][1])}.dtype' if isinstance(x[4], list) else 'torch.' + x[4]
+            return f'_new({x[1]!r}, {shape}, {_identifier(x[3])}, {dtype})'
         raise HostError(f'expression {op}')
+
+    @staticmethod
+    def dtype(t):
+        if t not in DTYPES:
+            raise HostError(f'no PyTorch dtype for {t}')
+        return 'torch.' + DTYPES[t]
 
     def block(self, statements, depth):
         pad = '    ' * depth
@@ -886,8 +1306,30 @@ class Emitter:
                 self.lines.append(f'{pad}{self.shared_name(s["shared_limit"])} = {self.e(s["bytes"])}')
             elif 'launch' in s:
                 self.launch(s, depth)
+            elif 'store' in s:
+                self.lines.append(f'{pad}_put({_identifier(s["store"])}, {self.e(s["index"])}, {self.e(s["value"])})')
+            elif 'alloc' in s:
+                value = f'_alloc({self.e(s["bytes"])}, {self.dtype(s["element"])}, {s["memory"]!r})'
+                self.lines.append(f'{pad}{self.assign(s["alloc"], value)}')
+            elif 'copy' in s:
+                values = f'_to_host({self.e(s["source"])}, {self.e(s["bytes"])}, {self.dtype(s["element"])})'
+                place = s['copy']
+                if place[0] == 'index':
+                    self.lines.append(f'{pad}_put_all({_identifier(place[1])}, {self.e(place[2])}, {values})')
+                else:
+                    t = integer_type(s['element'])
+                    self.lines.append(f'{pad}{_identifier(place[1])} = _w(_one({values}), {t!r})')
+            elif 'continue' in s or 'break' in s:
+                self.lines.append(pad + ('continue' if 'continue' in s else 'break'))
+            elif 'library' in s:
+                self.library(s, depth)
             else:
                 raise HostError(f'statement {sorted(s)}')
+
+    def assign(self, place, value):
+        if place[0] == 'index':
+            return f'_put({_identifier(place[1])}, {self.e(place[2])}, {value})'
+        return f'{_identifier(place[1])} = {value}'
 
     def returned(self, value):
         returns = self.returns
@@ -895,11 +1337,13 @@ class Emitter:
             if value is not None:
                 raise HostError(f'{self.ir["function"]} returns a value')
             return 'None'
+        def value_of(v, t):
+            return v if t == 'tensor' else f'_w({v}, {t!r})'
         if isinstance(returns, list):
             if value[0] == 'tuple':
-                return '(' + ''.join(f'_w({self.e(v)}, {t!r}), ' for v, t in zip(value[1:], returns)) + ')'
-            return '(lambda _v: (' + ''.join(f'_w(_v[{i}], {t!r}), ' for i, t in enumerate(returns)) + f'))({self.e(value)})'
-        return f'_w({self.e(value)}, {returns!r})'
+                return '(' + ''.join(value_of(self.e(v), t) + ', ' for v, t in zip(value[1:], returns)) + ')'
+            return '(lambda _v: (' + ''.join(value_of(f'_v[{i}]', t) + ', ' for i, t in enumerate(returns)) + f'))({self.e(value)})'
+        return value_of(self.e(value), returns)
 
     def message(self, parts):
         return ', '.join(repr(p) if isinstance(p, str) else self.e(p) for p in parts)
@@ -941,9 +1385,10 @@ class Emitter:
                  f'memory, the launch asks for ", _s{n})',
                  f'if _s{n} > {self.shared_name(kernel)}:',
                  f'    _fail("the launch asks for ", _s{n}, " bytes of dynamic shared memory, more than it opted in to")',
-                 f'_in{n}, _shape{n}, _val{n}, _out{n}, _omit{n} = {{}}, {{}}, {{}}, [], []']
+                 f'_in{n}, _shape{n}, _val{n}, _out{n}, _omit{n}, _init{n} = {{}}, {{}}, {{}}, [], [], {{}}']
         tensors = {}  # resource -> Python expression of the tensor (or None)
         nulls = []  # inputs the kernel never tests for null, which the launch may pass null
+        seeded = []  # outputs: the package's buffer starts from the memory's values, which the kernel may leave unwritten
         for param, arg in zip(parameters, s['arguments']):
             r = resources[binding[param]]
             value = self.e(arg)
@@ -959,6 +1404,8 @@ class Emitter:
                         nulls.append((r, value, dtype))
                 if r['kind'] in ('inout', 'output'):
                     lines += [f'if {value} is not None:', f'    _out{n}.append(({value}, {r["name"]!r}))']
+                if r['kind'] == 'output':
+                    seeded.append((r, value, dtype))
                 if r['kind'] == 'output' and r.get('optional'):  # left out; one the kernel needs is written and dropped
                     lines += [f'else:', f'    _omit{n}.append({r["name"]!r})']
             elif r['kind'] == 'value':
@@ -997,10 +1444,55 @@ class Emitter:
             lines += [f'_d{n} = _shape{n}[{stage["grid"]!r}]',
                       f'if tuple(-(-_d{n}[_i] // {block!r}[_i]) for _i in range(3)) != tuple(_g{n}):',
                       f'    _fail("{kernel} runs ", _d{n}, " threads in blocks of {block}, the launch a grid of ", _g{n})']
-        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n}, omit=_omit{n})',
+        for r, value, dtype in seeded:
+            if r.get('per') or r.get('length') or not r.get('extent'):
+                raise HostError(f'{kernel}: the output {r["name"]} is not sized by its extent alone')
+            count = f'_shape{n}[{r["extent"]!r}][0] * _shape{n}[{r["extent"]!r}][1] * _shape{n}[{r["extent"]!r}][2] * {r.get("scale", 1)}'
+            lines += [f'if {value} is not None:',
+                      f'    _init{n}[{r["name"]!r}] = _seed({value}, {r["name"]!r}, torch.{dtype}, {count})']
+        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n}, omit=_omit{n}, initial=_init{n})',
                   f'for _t, _name in _out{n}:',
                   f'    _store(_t, _name, _r{n}[_name])']
         self.lines += [pad + line for line in lines if line is not None]
+
+    def library(self, s, depth):
+        """A CUB device-wide call through qpel's library package of it (frontends/library.py): its buffers the first n
+        elements at its pointers, n its shape."""
+        pad = '    ' * depth
+        key = library_key(s)
+        if key not in self.packages:
+            self.lines.append(f'{pad}raise ValueError({f"no qpel package was built for {key}"!r})')
+            return
+        from generate_metal_host import BUFFER_TYPES
+        from qpel_types import element
+        package = Path(self.packages[key]['package'])
+        plan = json.loads((package/'generated/pipeline.json').read_text())
+        resources = {r['name']: r for r in plan['resources']}
+        pointers = [name for name in LIBRARY[s['library']] if name not in ('n', 'compare')]
+        for name, t in zip(pointers, s['types']):
+            if name not in resources or element(resources[name]['type']) != t:
+                raise HostError(f'{package.name} is not a package of {key}: its {name} is {resources.get(name, {}).get("type")}')
+        if resources.get('n', {}).get('kind') != 'shape':
+            raise HostError(f'{package.name} is not a package of {key}: it has no shape n')
+        self.launches += 1
+        n = self.launches
+        folder = os.path.relpath(package/'generated', self.out.parent)
+        lines = [f'_n{n} = {self.e(s["arguments"]["n"])}',
+                 f'if _n{n} < 0:', f'    _fail("{s["library"]} of ", _n{n}, " items")',
+                 f'if _n{n} > 0:  # CUB does nothing for none; a package\'s buffers are never empty',
+                 f'    _in{n} = {{}}']
+        outputs = []
+        for name in pointers:
+            r = resources[name]
+            local = f'_a{n}_{name}'
+            lines.append(f'    {local} = _span({self.e(s["arguments"][name])}, _n{n}, torch.{BUFFER_TYPES[element(r["type"])]}, {name!r})')
+            if r['kind'] in ('input', 'inout'):
+                lines.append(f'    _in{n}[{name!r}] = {local}')
+            if r['kind'] in ('inout', 'output'):
+                outputs.append((local, name))
+        lines.append(f'    _r{n} = _host({folder!r}).run(_in{n}, {{"n": (_n{n}, 1, 1)}}, {{}})')
+        lines += [f'    _store({local}, {name!r}, _r{n}[{name!r}])' for local, name in outputs]
+        self.lines += [pad + line for line in lines]
 
     def helpers(self):
         """The host functions the launcher calls, as Python functions."""
@@ -1030,7 +1522,7 @@ class Emitter:
     def function(self):
         ir = self.ir
         params = [_identifier(p['name']) for p in ir['parameters']]
-        self.returns = None
+        self.returns = ir.get('returns')
         self.lines = [f'def {_identifier(ir["function"])}({", ".join(params)}):',
                       f'    """{ir["function"]} ({ir["source"]}), from its host IR, on the Apple GPU."""']
         self.parameters(ir['parameters'])
@@ -1038,6 +1530,12 @@ class Emitter:
         self.lines += [f'    {self.shared_name(k)} = 49152  # CUDA\'s dynamic shared memory without an opt-in' for k in launched]
         self.block(ir['body'], 1)
         return '\n'.join(self.lines) + '\n'
+
+
+def library_key(s):
+    """The name a library statement's package is given by in generate's packages: the call and its element types,
+    with its order for a sort ('cub::DeviceScan::InclusiveSum<i32, i64>', 'cub::DeviceMergeSort::SortPairs<i64, i32, less>')."""
+    return f'{s["library"]}<{", ".join(s["types"] + ([s["compare"]] if "compare" in s else []))}>'
 
 
 def _launches(body):
