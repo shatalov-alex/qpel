@@ -1,4 +1,4 @@
-# qpel host IR (design, first slice)
+# qpel host IR (design, three slices)
 
 A CUDA library's kernels are launched by host functions: they read tensor shapes, compute scalars and
 launch geometry, pick a template instantiation at run time, opt in to more shared memory, and launch on
@@ -15,6 +15,8 @@ A host function is a list of host statements over three kinds of values:
 | tensor | a parameter: dtype, may be optional (`at::optional<at::Tensor>`) | `means2d`, `backgrounds` |
 | scalar | a parameter or a local: `u32`, `i32`, `i64`, `bool`, from tensor queries and arithmetic | `N = packed ? 0 : means2d.size(-2)` |
 | launch | a kernel instance, grid, block, dynamic shared memory, arguments | `rasterize_to_pixels_3dgs_fwd_kernel<CDIM, 16, 256><<<grid, threads, shmem_size, stream>>>(...)` |
+| tensor local | allocated by the function, possibly returned | `at::Tensor tiles_per_gauss = at::zeros_like(depths, opt.dtype(at::kInt))` |
+| vector, memory | a `std::vector` local; device memory (a pointer); host memory | `std::vector<int64_t *> device_cumsum(device_count, nullptr)` |
 
 Statements:
 
@@ -39,8 +41,25 @@ Statements:
   (`t.data_ptr<T>()`, `const_data_ptr`, through `reinterpret_cast` to a vector type; the tensor must hold `T`, as
   PyTorch checks), or an optional tensor's storage or null (`opt.has_value() ? opt.value().data_ptr<T>() : nullptr`).
   A pointer tested as a bool is a null test.
+- `let t: tensor = new`: `at::empty({n}, opts)`, `at::zeros(...)`, `at::empty_like(t[, opts])`, `at::zeros_like(...)`,
+  the options a tensor's (`t.options()`, a local of them, `.dtype(at::kInt)`); `at::Tensor t;` then `t = at::empty(...)`.
+- `let v: vector = vector(n, fill)`: `std::vector<T> v(n, x)` of integers or pointers; `v[i]` reads, `v[i] = x` stores.
+- `alloc place, bytes, T, device|host`: `cudaMalloc`, `cudaMallocAsync` (device memory, T's elements) and
+  `cudaMallocHost` (host memory), into a pointer local or a vector's element.
+- `copy place, source, bytes, T`: `cudaMemcpy` and `cudaMemcpyAsync` with `cudaMemcpyDeviceToHost`, into `&v[i]`, a
+  host pointer or an integer local.
+- `library f, types, arguments`: CUB's device-wide `f` written as gsplat's `CUB_WRAPPER_ASYNC` writes it, `do { size_t
+  bytes = 0; void *temp = nullptr; f(temp, bytes, args..., stream); cudaMallocAsync(&temp, bytes, stream); f(temp,
+  bytes, args..., stream); cudaFreeAsync(temp, stream); } while (false)`: `cub::DeviceScan::InclusiveSum` and
+  `ExclusiveSum` (in, out, n) and `cub::DeviceMergeSort::SortPairs` and `StableSortPairs` (keys, values, n, by
+  `less` of the key type). The sizing call must take the arguments the running call takes.
+- `continue` and `break` in a loop.
+- Pointer arithmetic: `p + k`, `k + p`, `p - k` on a pointer to a type with a PyTorch dtype, `p` a tensor's storage,
+  device memory, or a vector's element holding one.
 - The stream (`at::cuda::getCurrentCUDAStream()`) and device guards are the PyTorch op host's: the op
-  runs on PyTorch's MPS device in order.
+  runs on PyTorch's MPS device in order. So are frees (`cudaFree`, `cudaFreeAsync`, `cudaFreeHost`) and waits
+  (`cudaStreamSynchronize`, `cudaDeviceSynchronize`): PyTorch frees a buffer once nothing holds it, and a copy back
+  to the host waits for the work queued before it.
 
 Statements run in order; launches on the one stream are ordered as CUDA orders them.
 
@@ -64,9 +83,20 @@ The original's dynamic shared memory size is checked against the size the packag
 gives with the package (`generate(ir, {kernel: {'package': ..., 'dynamic_shared': bytes}}, out)`).
 
 A construct the host IR does not carry raises `HostError` when the launcher is read; none is left out. That covers
-`(void)` of anything but a name, a literal or `cudaSetDevice` (a device guard, the op host's), arithmetic on pointers,
-casts other than integer and bool ones, an `if` with an initializer, and a `cudaFuncSetAttribute` compared otherwise
-or guarding more than an error.
+`(void)` of anything but a name, a literal, `cudaSetDevice` (a device guard, the op host's) or a runtime call above,
+the difference of two pointers, casts other than integer and bool ones, an `if` with an initializer, a
+`cudaFuncSetAttribute` compared otherwise or guarding more than an error, copies other than to the host, a `do` loop
+other than a library call's block, and a sort by other than `less`.
+
+Memory in the generated op: device memory is a PyTorch tensor on the MPS device, its values undefined as CUDA leaves
+them; a pointer is a view from its element to the end of its allocation, so `p + k` and `p - k` stay inside it or
+raise, as do a copy reading past it and a library call over more elements than it holds. Host memory and vectors are
+Python lists, indexed in bounds or raising. A pointer argument of a launch is bound as a tensor argument is, the
+package's extents from the view's length.
+A library stage runs the qpel package of its call (frontends/library.py, LIBRARIES.md), given to `generate` under
+`host_ir.library_key(statement)`, such as `cub::DeviceScan::InclusiveSum<i32, i64>`, on the first n elements at its
+pointers. qpel's scan adds in the output's type; its merge sort is stable, one of the orders CUB's `SortPairs`, which
+is not, may give.
 
 ## First slice (done)
 
@@ -102,12 +132,21 @@ dispatch, its early return and its assert read into the host IR. Its PyTorch op,
 gaussian's tiles and then writing the intersections' ids, bit for bit as the package run with the values the
 launcher computes; with nothing to intersect it returns, and the assert raises (tests/test_host_ir.py).
 
+## Third slice (done)
+
+gsplat's `intersect_tile_kernels_privateuseone` (IntersectTile.cu, unmodified): three launches of two kernels, the
+tensors and device memory allocated between them, its vectors of per-device pointers and counts, the scan of the
+counts and the merge sort of the intersections as library stages, the total copied back to the host and the
+intersections' tensors sized by it, its `continue`, its two early returns and its tuple of tensors. Its PyTorch op,
+given packages of `intersect_tile_kernel`, `add_counts_kernel`, qpel's scan of `int` into `long long` and qpel's merge
+sort of `long long` keys and `int` values, gives the counts and the intersections' ids bit for bit as the packages run
+by hand, in gsplat's order or sorted by key (tests/test_host_ir.py).
+
 Not yet:
 
-- several launches per function, with tensors allocated between them (`at::empty`, `cudaMallocAsync`), and CUB's
-  device-wide scan and sort as library stages (gsplat's `intersect_tile_kernels_privateuseone`);
 - a launch inside a called host function;
-- memsets and copies, events and stream waits;
+- memsets, copies to the device and between devices, events and stream waits;
+- CUB's radix sorts and other device-wide calls, and a library call not written as gsplat's wrapper writes it;
 - CUDA graphs (llama.cpp);
 - dispatch over several parameters, or over several types (the stand-in instantiates float alone);
 - hosts in C++ (CUDA runtime) and metal-cpp.

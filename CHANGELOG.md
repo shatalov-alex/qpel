@@ -87,8 +87,18 @@ older programs keep building.
   Metal), a type dispatch's immediately called lambda, stream locals, integer launch grids, and packages over the
   threads domain, whose grid the launch's must equal. gsplat's `launch_intersect_tile_kernels`, unmodified, runs both
   of gsplat's passes (counting, then the intersections' ids) bit for bit as the package run by hand.
+- **The host IR, third slice**: several launches per function with tensors allocated between them (`at::empty`,
+  `at::zeros_like` and their kin, with a tensor's options and dtype), `std::vector` locals, device and host memory
+  (`cudaMallocAsync`, `cudaMallocHost`), pointer arithmetic, copies back to the host (`cudaMemcpyAsync`), `continue`
+  and `break`, tensors returned in a tuple, and CUB's device-wide calls as library stages, run through qpel's
+  library packages of them (`cub::DeviceScan::InclusiveSum` and `ExclusiveSum`, `cub::DeviceMergeSort::SortPairs` and
+  `StableSortPairs` by less, written as gsplat's `CUB_WRAPPER_ASYNC` does). gsplat's
+  `intersect_tile_kernels_privateuseone`, unmodified, gives the counting pass's counts and the intersections' ids, as
+  the packages run by hand, sorted when asked (tests/test_host_ir.py).
 
 ### Fixed
+- The host IR read a compound assignment's types from a field clang does not write (`computationResultType`), so it
+  refused every compound assignment of a real launcher; it now reads `computeLHSType` and `computeResultType`.
 - The wheel now ships frontends/coalesced.py and frontends/soft_double.py.
 
 ## [0.7.0] — 2026-11-23
