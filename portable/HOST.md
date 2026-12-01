@@ -55,7 +55,7 @@ Statements:
   `less` of the key type). The sizing call must take the arguments the running call takes.
 - `continue` and `break` in a loop.
 - Pointer arithmetic: `p + k`, `k + p`, `p - k` on a pointer to a type with a PyTorch dtype, `p` a tensor's storage,
-  device memory, or a vector's element holding one.
+  device memory, or a vector's element holding one; `p == nullptr` and `p != nullptr` are null tests.
 - The stream (`at::cuda::getCurrentCUDAStream()`) and device guards are the PyTorch op host's: the op
   runs on PyTorch's MPS device in order. So are frees (`cudaFree`, `cudaFreeAsync`, `cudaFreeHost`) and waits
   (`cudaStreamSynchronize`, `cudaDeviceSynchronize`): PyTorch frees a buffer once nothing holds it, and a copy back
@@ -84,7 +84,8 @@ gives with the package (`generate(ir, {kernel: {'package': ..., 'dynamic_shared'
 
 A construct the host IR does not carry raises `HostError` when the launcher is read; none is left out. That covers
 `(void)` of anything but a name, a literal, `cudaSetDevice` (a device guard, the op host's) or a runtime call above,
-the difference of two pointers, casts other than integer and bool ones, an `if` with an initializer, a
+other operations on pointers (their difference, their order), a vector built other than from a count and a fill of
+its element type, a compound assignment to an element whose index calls a function, casts other than integer and bool ones, an `if` with an initializer, a
 `cudaFuncSetAttribute` compared otherwise or guarding more than an error, copies other than to the host, a `do` loop
 other than a library call's block, and a sort by other than `less`.
 
@@ -118,6 +119,8 @@ How a launch reaches the package:
   grid's shape, in blocks) must run the launch's grid: `ceil(shape / block)` in each dimension equals it;
 - a buffer the kernel never tests for null, which the launch passes null (gsplat's ids of packed inputs when unpacked),
   is bound to zeros of its extent, which the original's threads never read; an output so passed is written and dropped.
+- an output starts from the values of the memory the launch passes (the Metal host's `run(..., initial=...)`), so what
+  the kernel leaves unwritten keeps its values, as in CUDA, and the whole buffer is stored back.
   A misuse that would fault in CUDA (a packed call without its ids) computes on those zeros instead.
 
 clang's unit is parsed afresh for the host IR, because the kernel importer rewrites the cached one in place.

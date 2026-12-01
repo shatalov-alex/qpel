@@ -100,13 +100,18 @@ def generate(plan, shader):
     shapes = [r['name'] for r in resources if r['kind'] == 'shape']
     outputs = [r['name'] for r in resources if r['kind'] in ('output', 'inout')]
     values = [r['name'] for r in resources if r['kind'] == 'value']
+    written = [r['name'] for r in resources if r['kind'] == 'output']
     lines = [PRELUDE, 'SHADER_FILE = ' + repr(plan['module'] + '.cu'),
              'SHADER_SHA256 = ' + repr(hashlib.sha256(shader).hexdigest()), '',
-             'def run(inputs, shapes, values=None, *, device=0, omit=()):',
+             'def run(inputs, shapes, values=None, *, device=0, omit=(), initial=None):',
              '    """CuPy arrays in/out; shapes are (W,H,N); values are scalars; each stage completes before the next.',
              '    An optional input is left out by leaving it out of inputs, an optional output by naming it in omit:',
-             '    the kernel receives a null pointer."""',
+             '    the kernel receives a null pointer. An output named in initial starts from those values (in a copy),',
+             '    so what the kernels leave unwritten keeps them."""',
              '    values = {} if values is None else values',
+             '    initial = {} if initial is None else initial',
+             f'    if not set(initial) <= set({written!r}) or set(initial) & set(omit):',
+             '        raise ValueError("Initial values must name outputs that are not left out")',
              '    if type(device) is not int or device < 0:',
              '        raise ValueError("CUDA device must be a nonnegative integer")',
              f'    if not set({required!r}) <= set(inputs) <= set({inputs!r}) or set(shapes) != set({shapes!r}) or set(values) != set({values!r}) or not set(omit) <= set({optional!r}):',
@@ -134,6 +139,11 @@ def generate(plan, shader):
             lines += [pad + f'    value = inputs[{name!r}]',
                       pad + f"    if not isinstance(value, cp.ndarray) or value.device.id != device or value.dtype != cp.{CUPY_BUFFERS[element(r['type'])]} or value.size != {_count(r)}:",
                       pad + '        raise ValueError("Input device, dtype or element count does not match Pipeline")']
+        if r['kind'] == 'output':
+            name = r['name']
+            lines += [f'    if {name!r} in initial:', f'        value = initial[{name!r}]',
+                      f"        if not isinstance(value, cp.ndarray) or value.device.id != device or value.dtype != cp.{CUPY_BUFFERS[element(r['type'])]} or value.size != {_count(r)}:",
+                      '            raise ValueError("Initial values\' device, dtype or element count does not match Pipeline")']
     lines += ['    with cp.cuda.Device(device):', '        stream = cp.cuda.get_current_stream()',
               '        lib = _library(device)']
     for r in resources:
@@ -145,6 +155,8 @@ def generate(plan, shader):
         elif r['kind'] not in ('shape', 'value'):
             allocate = 'zeros' if r['kind'] == 'zeroed' else 'empty'  # zeroed scratch starts at zero
             line = f"buffers[{name!r}] = cp.{allocate}({_count(r)}, dtype=cp.{CUPY_BUFFERS[element(r['type'])]})"
+            if r['kind'] == 'output':  # or from its initial values
+                line = f"buffers[{name!r}] = cp.array(initial[{name!r}], copy=True, order=\"C\").reshape(-1) if {name!r} in initial else {line.split(' = ', 1)[1]}"
         else:
             continue
         if r.get('optional'):  # left out: a null pointer

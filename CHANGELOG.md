@@ -95,6 +95,9 @@ older programs keep building.
   `StableSortPairs` by less, written as gsplat's `CUB_WRAPPER_ASYNC` does). gsplat's
   `intersect_tile_kernels_privateuseone`, unmodified, gives the counting pass's counts and the intersections' ids, as
   the packages run by hand, sorted when asked (tests/test_host_ir.py).
+- The generated Metal and CUDA hosts' `run` takes `initial=`: an output named there starts from those values (in a
+  copy), so what the kernels leave unwritten keeps them. The host IR's ops seed every output from the memory the
+  launch passes, as CUDA leaves unwritten memory alone.
 
 ### Fixed
 - The host IR read a compound assignment's types from a field clang does not write (`computationResultType`), so it

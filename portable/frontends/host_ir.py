@@ -304,6 +304,11 @@ class Reader:
             return ['unary', node['opcode'], self.expr(node['inner'][0]), self.result(node, node['opcode'] == '!')]
         if kind == 'BinaryOperator' and node.get('opcode') in ('+', '-') and _pointee(_type(node)):
             return self.offset(node)
+        if kind == 'BinaryOperator' and node.get('opcode') in ('==', '!=') and any(_pointee(_type(c)) for c in node['inner']):
+            a, b = (self.expr(c) for c in node['inner'])
+            if ['null'] in (a, b):  # p == nullptr, p != nullptr: a null test
+                test = ['nonnull', b if a == ['null'] else a]
+                return test if node['opcode'] == '!=' else ['unary', '!', test, 'bool']
         if kind == 'BinaryOperator' and any(_pointee(_type(c)) for c in node['inner']):
             raise HostError(f'{node.get("opcode")} of pointers{_where(node)}')
         if kind == 'ArraySubscriptExpr':
@@ -427,7 +432,10 @@ class Reader:
             if not 1 <= len(args) <= 2:
                 raise HostError(f'at::{name} of {len(args)} arguments{_where(node)}')
             like = self.tensor(args[0])
-            return ['new', FACTORIES[name], None, like, self.options_of(args[1])[1] if len(args) == 2 else None]
+            if len(args) == 1:
+                return ['new', FACTORIES[name], None, like, None]
+            source, dtype = self.options_of(args[1])  # other options carry their own tensor's dtype
+            return ['new', FACTORIES[name], None, like, dtype if dtype or source == like else ['of', source]]
         if len(args) != 2:
             raise HostError(f'at::{name} without a tensor\'s options: a CPU tensor{_where(node)}')
         like, dtype = self.options_of(args[1])
@@ -663,6 +671,8 @@ class Reader:
         work, lhs = computed('computeResultType'), computed('computeLHSType')
         if work is None or lhs is None:
             raise HostError(f'{node["opcode"]} computed in {node.get("computeResultType")}{_where(node)}')
+        if place[0] == 'index' and 'call' in json.dumps(place[2]):
+            raise HostError(f'{node["opcode"]} on an element whose index calls a function: it would be called twice{_where(node)}')
         left = ['cast', work, ['cast', lhs, place]]
         return assign(['cast', t, ['binary', op, left, ['cast', work, self.expr(value)], work]])
 
@@ -721,8 +731,11 @@ class Reader:
                 raise HostError(f'a vector of {element}{_where(d)}')
             construct = _strip(init) if init else {}
             args = [a for a in construct.get('inner', ()) if a.get('kind') != 'CXXDefaultArgExpr']
-            if construct.get('kind') != 'CXXConstructExpr' or not 1 <= len(args) <= 2:
-                raise HostError(f'a vector built from {construct.get("kind")} of {len(args)} values{_where(d)}')
+            if construct.get('kind') != 'CXXConstructExpr' or not 1 <= len(args) <= 2 or integer_type(_type(args[0])) in (None, 'bool'):
+                raise HostError(f'a vector built from {construct.get("kind")} of {[_type(a) for a in args]}{_where(d)}')
+            if len(args) == 2 and not (integer_type(_type(args[1])) if integer_type(element) else
+                                       _pointee(_type(args[1])) or _strip(args[1]).get('kind') == 'CXXNullPtrLiteralExpr'):
+                raise HostError(f'a vector of {element} filled with {_type(args[1])}{_where(d)}')
             fill = self.expr(args[1]) if len(args) == 2 else (['null'] if _pointee(element) else ['int', 0, integer_type(element)])
             self.names.add(name)
             return [{'let': name, 'type': 'vector', 'value': ['vector', ['cast', 'i64', self.expr(args[0])], fill]}]
@@ -842,7 +855,7 @@ class Reader:
                 for d in n.get('inner', ()):
                     init = d.get('inner', [None])[-1] if d.get('inner') else None
                     if d.get('kind') != 'VarDecl' or init is None or self.expr(init) not in (['null'], ['cast', 'u64', ['int', 0, 'i32']]):
-                        raise HostError(f'{d.get("name")} in a library call\'s block{_where(d)}')
+                        raise HostError(f'{d.get("name")} in a do block: only CUB\'s wrapper of a library call\'s block is read{_where(d)}')
                     temps.add(d['name'])
                 continue
             x = _strip(n)
@@ -850,12 +863,13 @@ class Reader:
                 x = _strip(x['inner'][0])
             callee = _callee(x) if x.get('kind') == 'CallExpr' else None
             if callee is None:
-                raise HostError(f'{x.get("kind")} in a library call\'s block{_where(n)}')
+                raise HostError(f'{x.get("kind")} in a do block: only CUB\'s wrapper of a library call\'s block is read{_where(n)}')
             if callee.get('name') in ('cudaMalloc', 'cudaMallocAsync', 'cudaFree', 'cudaFreeAsync') and temp(x['inner'][1]):
                 continue  # the temporary storage: the library package's own scratch
             full = f'{self.shared["owners"].get(callee.get("id"), "")}::{callee.get("name")}'
             if full not in LIBRARY or not (temp(x['inner'][1]) and temp(x['inner'][2])):
-                raise HostError(f'{full.lstrip(":")} in a library call\'s block{_where(n)}')
+                raise HostError(f'{full.lstrip(":")} in a do block: only CUB\'s wrapper of a library call\'s block, as '
+                                f'CUB_WRAPPER_ASYNC writes it, is read{_where(n)}')
             calls.append((full, x))
         if len(calls) != 2 or calls[0][0] != calls[1][0]:
             raise HostError(f'a library call\'s block of {len(calls)} calls{_where(node)}')
@@ -1046,6 +1060,15 @@ def _flat(t, name, dtype):
     return t.view(dtype)
 
 
+def _seed(t, name, dtype, count):
+    """An output's starting values: the memory the launch passes, as count elements of dtype (zeros past its end,
+    which are never stored back), so what the kernel leaves unwritten keeps its values, as in CUDA."""
+    flat = _flat(t, name, dtype)
+    if flat.numel() >= count:
+        return flat[:count].clone()
+    return torch.cat([flat, torch.zeros(count - flat.numel(), dtype=dtype, device=flat.device)])
+
+
 def _store(t, name, result):
     _tensor(t, name)
     if not t.is_contiguous():
@@ -1127,7 +1150,9 @@ def _to_host(src, nbytes, dtype):
         raise ValueError("a copy to the host from " + ("a null pointer" if src is None else "host memory"))
     if nbytes % dtype.itemsize:
         raise ValueError(str(nbytes) + " bytes are not a whole number of " + str(dtype) + " elements")
-    raw = src.contiguous().view(-1).view(torch.uint8)
+    if not src.is_contiguous():
+        raise ValueError("a copy to the host from a non-contiguous tensor's storage")
+    raw = src.view(-1).view(torch.uint8)
     if raw.numel() < nbytes:
         raise IndexError("the copy reads " + str(nbytes) + " bytes of " + str(raw.numel()))
     return raw[:nbytes].cpu().view(dtype).tolist()
@@ -1232,7 +1257,8 @@ class Emitter:
             return f'_vector({self.e(x[1])}, {self.e(x[2])})'
         if op == 'new':
             shape = 'None' if x[2] is None else '[' + ', '.join(self.e(d) for d in x[2]) + ']'
-            return f'_new({x[1]!r}, {shape}, {_identifier(x[3])}, {"None" if x[4] is None else "torch." + x[4]})'
+            dtype = 'None' if x[4] is None else f'{_identifier(x[4][1])}.dtype' if isinstance(x[4], list) else 'torch.' + x[4]
+            return f'_new({x[1]!r}, {shape}, {_identifier(x[3])}, {dtype})'
         raise HostError(f'expression {op}')
 
     @staticmethod
@@ -1359,9 +1385,10 @@ class Emitter:
                  f'memory, the launch asks for ", _s{n})',
                  f'if _s{n} > {self.shared_name(kernel)}:',
                  f'    _fail("the launch asks for ", _s{n}, " bytes of dynamic shared memory, more than it opted in to")',
-                 f'_in{n}, _shape{n}, _val{n}, _out{n}, _omit{n} = {{}}, {{}}, {{}}, [], []']
+                 f'_in{n}, _shape{n}, _val{n}, _out{n}, _omit{n}, _init{n} = {{}}, {{}}, {{}}, [], [], {{}}']
         tensors = {}  # resource -> Python expression of the tensor (or None)
         nulls = []  # inputs the kernel never tests for null, which the launch may pass null
+        seeded = []  # outputs: the package's buffer starts from the memory's values, which the kernel may leave unwritten
         for param, arg in zip(parameters, s['arguments']):
             r = resources[binding[param]]
             value = self.e(arg)
@@ -1377,6 +1404,8 @@ class Emitter:
                         nulls.append((r, value, dtype))
                 if r['kind'] in ('inout', 'output'):
                     lines += [f'if {value} is not None:', f'    _out{n}.append(({value}, {r["name"]!r}))']
+                if r['kind'] == 'output':
+                    seeded.append((r, value, dtype))
                 if r['kind'] == 'output' and r.get('optional'):  # left out; one the kernel needs is written and dropped
                     lines += [f'else:', f'    _omit{n}.append({r["name"]!r})']
             elif r['kind'] == 'value':
@@ -1415,7 +1444,13 @@ class Emitter:
             lines += [f'_d{n} = _shape{n}[{stage["grid"]!r}]',
                       f'if tuple(-(-_d{n}[_i] // {block!r}[_i]) for _i in range(3)) != tuple(_g{n}):',
                       f'    _fail("{kernel} runs ", _d{n}, " threads in blocks of {block}, the launch a grid of ", _g{n})']
-        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n}, omit=_omit{n})',
+        for r, value, dtype in seeded:
+            if r.get('per') or r.get('length') or not r.get('extent'):
+                raise HostError(f'{kernel}: the output {r["name"]} is not sized by its extent alone')
+            count = f'_shape{n}[{r["extent"]!r}][0] * _shape{n}[{r["extent"]!r}][1] * _shape{n}[{r["extent"]!r}][2] * {r.get("scale", 1)}'
+            lines += [f'if {value} is not None:',
+                      f'    _init{n}[{r["name"]!r}] = _seed({value}, {r["name"]!r}, torch.{dtype}, {count})']
+        lines += [f'_r{n} = _host({folder!r}).run(_in{n}, _shape{n}, _val{n}, omit=_omit{n}, initial=_init{n})',
                   f'for _t, _name in _out{n}:',
                   f'    _store(_t, _name, _r{n}[_name])']
         self.lines += [pad + line for line in lines if line is not None]

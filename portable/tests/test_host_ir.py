@@ -118,6 +118,26 @@ class Semantics(unittest.TestCase):
                 module.h(0, 7)  # 0 - 1 in u64, then i64: -1; 250 + 10 in u8: 4; i8 126, 127, then -128
             self.assertIsNone(module.h(0, 1))  # the return leaves the function from inside the loop
 
+    def test_continue_and_break(self):
+        from frontends import host_ir
+        i = ['name', 'i']
+        ir = {'function': 'c', 'source': 'c.cu', 'parameters': [],
+              'body': [{'let': 'seen', 'type': 'i32', 'value': ['int', 0, 'i32']},
+                       {'for': 'i', 'type': 'i32', 'begin': ['int', 0, 'i64'], 'end': ['int', 9, 'i64'],
+                        'body': [{'if': ['binary', '==', i, ['int', 1, 'i32'], 'bool'], 'then': [{'continue': None}], 'else': []},
+                                 {'if': ['binary', '==', i, ['int', 4, 'i32'], 'bool'], 'then': [{'break': None}], 'else': []},
+                                 {'set': 'seen', 'value': ['binary', '+', ['binary', '*', ['name', 'seen'], ['int', 10, 'i32'], 'i32'],
+                                                            i, 'i32']}]},
+                       {'error': ['seen=', ['name', 'seen']]}]}
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                import torch  # noqa: F401
+            except ImportError:
+                unavailable(self, 'gpu', 'PyTorch required')
+            module = load(host_ir.generate(ir, {}, Path(work)/'op.py'), 'loop_op')
+            with self.assertRaisesRegex(ValueError, '^seen=23$'):  # 0, (1 skipped), 2, 3, then the break at 4
+                module.c()
+
     def test_memory(self):
         """Pointers as views to the end of their allocation, host memory and vectors as lists: C++'s out-of-bounds
         reads and writes raise."""
@@ -164,19 +184,38 @@ class Semantics(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'a tensor of shape'):
                 m._new('empty', [-1], t, None)
             self.assertEqual(m._new('zeros', [2], t, torch.int32).dtype, torch.int32)
+            with self.assertRaisesRegex(ValueError, 'non-contiguous'):
+                m._to_host(t.view(2, 3).t(), 8, torch.int64)
+            if torch.backends.mps.is_available():  # an output's starting values: the memory, zeros past its end
+                d = t.to('mps')
+                self.assertEqual(m._seed(d, 'o', torch.int64, 8).tolist(), [0, 1, 2, 3, 4, 5, 0, 0])
+                self.assertEqual(m._seed(m._offset(d, 4, torch.int64), 'o', torch.int64, 1).tolist(), [4])
 
 
 REFUSED = r"""
 #include <cuda_runtime.h>
-namespace at { struct Tensor { template <class T> T* data_ptr() const; }; }
+#include <vector>
+namespace at { struct TensorOptions {};
+               struct Tensor { template <class T> T* data_ptr() const; TensorOptions options() const; };
+               Tensor zeros_like(const Tensor&, TensorOptions = {}); }
+void vector_copy(int n) { std::vector<long> a(n, 0); std::vector<long> b(a); }
+int pick(int i) { return i; }
+void index_call(int n) { std::vector<long> v(n, 0); v[pick(0)] += 1; }
+struct S { int a; };
+void alloc_struct(int n) { S* p = nullptr; (void)cudaMallocAsync(&p, 8, 0); }
+void pointer_order(at::Tensor x, at::Tensor y) { bool b = x.data_ptr<float>() < y.data_ptr<float>(); }
+void null_compare(at::Tensor x) { bool a = x.data_ptr<float>() != nullptr; bool b = nullptr == x.data_ptr<float>(); }
+void like_other(at::Tensor a, at::Tensor b) { at::Tensor c = at::zeros_like(a, b.options()); }
 __global__ void k(float* x) {}
 void pointer_arithmetic(at::Tensor x, int n) { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>() + n); }
 void pointer_difference(at::Tensor x, at::Tensor y) { long d = x.data_ptr<float>() - y.data_ptr<float>(); }
 void copy_to_device(at::Tensor x, at::Tensor y) { (void)cudaMemcpyAsync(x.data_ptr<float>(), y.data_ptr<float>(), 8, cudaMemcpyHostToDevice, 0); }
 void loop_do(int n) { do { n -= 1; } while (n > 0); }
 void launch_do(at::Tensor x) { do { k<<<dim3(1), dim3(1)>>>(x.data_ptr<float>()); } while (false); }
-namespace cub { struct DeviceMergeSort { template <typename... A> static cudaError_t SortPairs(A...); };
-                struct DeviceScan { template <typename... A> static cudaError_t InclusiveSum(A...); }; }
+namespace cub { struct DeviceMergeSort { template <typename... A> static cudaError_t SortPairs(A...);
+                                         template <typename... A> static cudaError_t StableSortPairs(A...); };
+                struct DeviceScan { template <typename... A> static cudaError_t InclusiveSum(A...);
+                                    template <typename... A> static cudaError_t ExclusiveSum(A...); }; }
 namespace cuda { namespace std { template <class T> struct less {}; template <class T> struct greater {}; } }
 #define WRAPPED(f, ...) do { size_t bytes = 0; void* temp = nullptr; (void)f(temp, bytes, __VA_ARGS__, (cudaStream_t)0); \
     (void)cudaMallocAsync(&temp, bytes, 0); (void)f(temp, bytes, __VA_ARGS__, (cudaStream_t)0); (void)cudaFreeAsync(temp, 0); } while (false)
@@ -186,6 +225,10 @@ void sort_greater(at::Tensor k, at::Tensor v, long n) {
 void sort_less(at::Tensor k, at::Tensor v, long n) {
     WRAPPED(cub::DeviceMergeSort::SortPairs, k.data_ptr<long long>(), v.data_ptr<int>(), n, ::cuda::std::less<long long>{});
 }
+void stable_sort(at::Tensor k, at::Tensor v, long n) {
+    WRAPPED(cub::DeviceMergeSort::StableSortPairs, k.data_ptr<long long>(), v.data_ptr<int>(), n, ::cuda::std::less<long long>{});
+}
+void exclusive_scan(at::Tensor a, at::Tensor b, long n) { WRAPPED(cub::DeviceScan::ExclusiveSum, a.data_ptr<int>(), b.data_ptr<long long>(), n); }
 void scan_resized(at::Tensor a, at::Tensor b, long n) {
     do { size_t bytes = 0; void* temp = nullptr; (void)cub::DeviceScan::InclusiveSum(temp, bytes, a.data_ptr<int>(), b.data_ptr<long long>(), n, (cudaStream_t)0);
          (void)cudaMallocAsync(&temp, bytes, 0);
@@ -232,7 +275,9 @@ class Refused(unittest.TestCase):
         from frontends import host_ir
         for function, message in (('pointer_difference', '- of pointers'), ('void_memset', r'\(void\) of CallExpr cudaMemsetAsync'),
                                   ('copy_to_device', 'cudaMemcpyHostToDevice: only copies to the host'), ('loop_do', 'a do loop'),
-                                  ('launch_do', "CUDAKernelCallExpr in a library call's block"),
+                                  ('launch_do', "CUDAKernelCallExpr in a do block"), ('vector_copy', 'a vector built from'),
+                                  ('index_call', 'called twice'), ('alloc_struct', 'cudaMallocAsync of S elements'),
+                                  ('pointer_order', '< of pointers'),
                                   ('sort_greater', 'only by less of its keys'), ('scan_resized', 'sized with other arguments'),
                                   ('opt_in_success', '!= cudaSuccess'), ('opt_in_guarding_launch', 'guarding more than an error'),
                                   ('if_init', 'initializer'), ('lambda_return', 'return inside an inlined lambda'),
@@ -251,6 +296,12 @@ class Refused(unittest.TestCase):
         stage = host_ir.read(self.source, 'sort_less', [], [])['body'][0]
         self.assertEqual((stage['library'], stage['types'], stage['compare'], host_ir.library_key(stage)),
                          ('cub::DeviceMergeSort::SortPairs', ['i64', 'i32'], 'less', 'cub::DeviceMergeSort::SortPairs<i64, i32, less>'))
+        for function, key in (('stable_sort', 'cub::DeviceMergeSort::StableSortPairs<i64, i32, less>'),
+                              ('exclusive_scan', 'cub::DeviceScan::ExclusiveSum<i32, i64>')):
+            self.assertEqual(host_ir.library_key(host_ir.read(self.source, function, [], [])['body'][0]), key)
+        tests = [s['value'] for s in host_ir.read(self.source, 'null_compare', [], [])['body']]
+        self.assertEqual(tests, [['nonnull', ['data', 'x', 'float']], ['unary', '!', ['nonnull', ['data', 'x', 'float']], 'bool']])
+        self.assertEqual(host_ir.read(self.source, 'like_other', [], [])['body'][0]['value'], ['new', 'zeros', None, 'a', ['of', 'b']])
         check = host_ir.read(self.source, 'glibc_style', [], [])['body'][0]
         self.assertEqual(check['message'], ['Assertion failed: n > 0'])
         self.assertEqual(check['check'][:2], ['cast', 'bool'])
@@ -505,13 +556,15 @@ class IntersectLauncher(unittest.TestCase):
                 total = int(cum[-1])
                 if not total:
                     continue
-                isect_ids = torch.empty(total, dtype=torch.int64, device='mps')
-                flatten_ids = torch.empty(total, dtype=torch.int32, device='mps')
+                # three elements more than the kernel writes: they keep their values, as in CUDA
+                isect_ids = torch.full((total + 3,), -7, dtype=torch.int64, device='mps')
+                flatten_ids = torch.full((total + 3,), -7, dtype=torch.int32, device='mps')
                 self.op.launch_intersect_tile_kernels(**dict(args, cum_tiles_per_gauss=torch.from_numpy(cum).to('mps')),
                                                       tiles_per_gauss=None, isect_ids=isect_ids, flatten_ids=flatten_ids)
                 want = self.by_hand(data, images, n, tw, th, cum)
-                np.testing.assert_array_equal(isect_ids.cpu().numpy(), want['isect_ids'].view(np.int64)[:total])
-                np.testing.assert_array_equal(flatten_ids.cpu().numpy(), want['flatten_ids'].view(np.int32)[:total])
+                np.testing.assert_array_equal(isect_ids.cpu().numpy()[:total], want['isect_ids'].view(np.int64)[:total])
+                np.testing.assert_array_equal(flatten_ids.cpu().numpy()[:total], want['flatten_ids'].view(np.int32)[:total])
+                self.assertEqual(isect_ids[total:].tolist() + flatten_ids[total:].tolist(), [-7] * 6)
 
     def test_nothing_to_do_returns(self):
         """No gaussians: the launcher returns before its launch, which would refuse the float radii."""
